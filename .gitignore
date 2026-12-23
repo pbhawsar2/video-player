@@ -3,7 +3,15 @@
 /.cache/
 **/*.rs.bk
 
-# Logs & temporary files
+# Logs, editors & temporary files
 *.log
 *.tmp
+*.swp
+*.swo
+*.bak
+*.orig
+*.rej
+*~
+.vscode/
+.idea/
 .DS_Store
