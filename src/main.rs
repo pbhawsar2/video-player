@@ -23,7 +23,7 @@ use video_player::ui::{LaunchOptions, run_gui};
 )]
 struct Cli {
     /// Local video path, file:// URI, or direct media stream URI
-    input: Option<String>,
+    input: Vec<String>,
 
     /// Print hardware isolation + GStreamer decoder probe and exit
     #[arg(long)]
@@ -41,7 +41,7 @@ struct Cli {
     #[arg(long)]
     scale: Option<f64>,
 
-    /// Initial playback speed preset (1.0, 1.25, 1.5, 2.0)
+    /// Initial playback speed preset (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
     #[arg(long)]
     speed: Option<f64>,
 
@@ -140,6 +140,8 @@ fn print_probe(topo: &hw_policy::DisplayTopology) {
         "nvvp9dec",
         "nvh264dec",
         "nvav1dec",
+        "fdkaacdec",
+        "avdec_aac",
         "scaletempo",
         "gtk4paintablesink",
         "pipewiresink",

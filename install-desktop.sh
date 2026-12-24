@@ -32,7 +32,20 @@ install -p -m 755 "${BIN_SRC}" "${BIN_DST}"
 install -p -m 644 "${ROOT_DIR}/assets/io.github.videoplayer.App.svg" "${ICON_DIR}/io.github.videoplayer.App.svg"
 
 # Substitute portable Exec path into the installed .desktop file so GNOME finds it even if ~/.local/bin is not in PATH
-sed "s|^Exec=.*|Exec=${BIN_DST} %U|" "${ROOT_DIR}/assets/io.github.videoplayer.App.desktop" > "${APP_DIR}/io.github.videoplayer.App.desktop"
+desktop="${APP_DIR}/io.github.videoplayer.App.desktop"
+# Quote the executable as a single desktop-entry argument, including custom prefixes.
+exec_path=${BIN_DST//%/%%}
+exec_path=${exec_path//\\/\\\\\\\\}
+exec_path=${exec_path//\"/\\\\\"}
+exec_path=${exec_path//\$/\\\\$}
+exec_path=${exec_path//\`/\\\\\`}
+while IFS= read -r line; do
+  if [[ "$line" == Exec=* ]]; then
+    printf 'Exec="%s" %%U\n' "$exec_path"
+  else
+    printf '%s\n' "$line"
+  fi
+done < "${ROOT_DIR}/assets/io.github.videoplayer.App.desktop" > "$desktop"
 chmod 644 "${APP_DIR}/io.github.videoplayer.App.desktop"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then

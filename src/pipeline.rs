@@ -18,13 +18,20 @@ pub enum PlayerEvent {
     VideoDimensions(u32, u32),
 }
 
-enum PipelineCmd {
-    Open(String),
-    SetPlaying(bool),
-    SetRate(f64),
+enum BusEvent {
     Buffering(i32),
     AsyncDone,
+    Eos,
+    Error(String),
+}
+
+enum PipelineCmd {
+    Open(u64, String),
+    SetPlaying(bool),
+    SetRate(f64),
+    Bus(u64, BusEvent),
     Seek(f64),
+    Skip(f64),
     SyncAudio,
     WakeUi,
     Stop,
@@ -33,7 +40,8 @@ enum PipelineCmd {
 
 struct WorkerShared {
     video_sink: gst::Element,
-    events: Arc<Mutex<Vec<PlayerEvent>>>,
+    generation: AtomicU64,
+    events: Mutex<Vec<(u64, PlayerEvent)>>,
     on_event: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
     event_wake_pending: Arc<AtomicBool>,
     want_playing: Arc<AtomicBool>,
@@ -87,7 +95,8 @@ impl PlayerEngine {
 
         let shared = Arc::new(WorkerShared {
             video_sink,
-            events: Arc::new(Mutex::new(Vec::new())),
+            generation: AtomicU64::new(0),
+            events: Mutex::new(Vec::new()),
             on_event: Arc::new(Mutex::new(None)),
             event_wake_pending: Arc::new(AtomicBool::new(false)),
             want_playing: Arc::new(AtomicBool::new(false)),
@@ -164,24 +173,29 @@ impl PlayerEngine {
             .event_wake_pending
             .store(false, Ordering::Release);
         if let Ok(mut q) = self.shared.events.lock() {
-            std::mem::take(&mut *q)
+            let current = self.shared.generation.load(Ordering::Acquire);
+            q.drain(..)
+                .filter_map(|(id, ev)| (id == current).then_some(ev))
+                .collect()
         } else {
             Vec::new()
         }
     }
 
     pub fn open(&self, uri: &str) -> Result<(), String> {
+        let id = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.want_playing.store(true, Ordering::Release);
         self.shared.is_buffering.store(false, Ordering::Release);
         self.shared.pos_ns.store(0, Ordering::Release);
         self.shared.dur_ns.store(0, Ordering::Release);
         self.shared.open_ready_ms.store(0, Ordering::Release);
         self.cmd_tx
-            .send(PipelineCmd::Open(uri.to_string()))
+            .send(PipelineCmd::Open(id, uri.to_string()))
             .map_err(|e| format!("Pipeline actor closed: {e}"))
     }
 
     pub fn stop(&self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.want_playing.store(false, Ordering::Release);
         self.shared.is_buffering.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(PipelineCmd::Stop);
@@ -224,7 +238,15 @@ impl PlayerEngine {
     }
 
     pub fn seek_secs(&self, target_secs: f64) {
-        let _ = self.cmd_tx.send(PipelineCmd::Seek(target_secs.max(0.0)));
+        if target_secs.is_finite() {
+            let _ = self.cmd_tx.send(PipelineCmd::Seek(target_secs));
+        }
+    }
+
+    pub fn skip_secs(&self, delta: f64) {
+        if delta.is_finite() {
+            let _ = self.cmd_tx.send(PipelineCmd::Skip(delta));
+        }
     }
 
     pub fn set_volume(&self, volume: f64) {
@@ -256,6 +278,7 @@ fn run_pipeline_actor(
     cmd_tx: mpsc::Sender<PipelineCmd>,
     shared: Arc<WorkerShared>,
 ) {
+    let mut generation = 0;
     let mut active_pipe: Option<gst::Pipeline> = None;
     let mut current_rate = f64::from_bits(shared.rate_bits.load(Ordering::Acquire));
     let mut pending_rate_apply = false;
@@ -286,6 +309,9 @@ fn run_pipeline_actor(
         };
 
         let mut latest_open: Option<String> = None;
+        let mut skip = 0.0;
+        let mut error = None;
+        let mut eos = false;
         let mut latest_seek: Option<f64> = None;
         let mut latest_play: Option<bool> = None;
         let mut latest_rate: Option<f64> = None;
@@ -295,7 +321,14 @@ fn run_pipeline_actor(
         let mut do_shutdown = false;
 
         let mut process_cmd = |cmd: PipelineCmd| match cmd {
-            PipelineCmd::Open(uri) => {
+            PipelineCmd::Open(id, uri) => {
+                generation = id;
+                error = None;
+                eos = false;
+                got_async_done = false;
+                latest_buf = None;
+                latest_play = None;
+                skip = 0.0;
                 latest_open = Some(uri);
                 latest_seek = None;
                 do_stop = false;
@@ -307,9 +340,27 @@ fn run_pipeline_actor(
             }
             PipelineCmd::SetPlaying(p) => latest_play = Some(p),
             PipelineCmd::SetRate(r) => latest_rate = Some(r),
-            PipelineCmd::Buffering(pct) => latest_buf = Some(pct),
-            PipelineCmd::AsyncDone => got_async_done = true,
-            PipelineCmd::Seek(t) => latest_seek = Some(t),
+            PipelineCmd::Bus(id, event) => {
+                if id == generation && !do_stop {
+                    match event {
+                        BusEvent::Buffering(pct) => latest_buf = Some(pct),
+                        BusEvent::AsyncDone => got_async_done = true,
+                        BusEvent::Eos => eos = true,
+                        BusEvent::Error(e) => {
+                            error.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            PipelineCmd::Seek(t) => {
+                latest_seek = Some(t);
+                skip = 0.0;
+                eos = false;
+            }
+            PipelineCmd::Skip(delta) => {
+                skip += delta;
+                eos = false;
+            }
             PipelineCmd::SyncAudio | PipelineCmd::WakeUi => {}
             PipelineCmd::Shutdown => do_shutdown = true,
         };
@@ -327,6 +378,10 @@ fn run_pipeline_actor(
         }
 
         if do_stop {
+            latest_buf = None;
+            got_async_done = false;
+            generation = 0;
+            open_started_at = None;
             teardown_pipeline(&mut active_pipe, &shared);
             pending_rate_apply = false;
             pending_seek = None;
@@ -336,22 +391,38 @@ fn run_pipeline_actor(
 
         if let Some(uri) = latest_open {
             teardown_pipeline(&mut active_pipe, &shared);
+            shared.is_buffering.store(false, Ordering::Release);
+            shared.open_ready_ms.store(0, Ordering::Release);
             pending_rate_apply = (current_rate - 1.0).abs() > 0.01;
             pending_seek = None;
             meta_resolved = false;
             dims_emitted = false;
             open_started_at = Some(Instant::now());
-            match build_and_start_pipeline(&uri, &cmd_tx, &shared) {
+            match build_and_start_pipeline(&uri, generation, &cmd_tx, &shared) {
                 Ok(pipe) => {
                     active_pipe = Some(pipe);
                 }
                 Err(err) => {
                     pending_rate_apply = false;
-                    push_event(&shared, PlayerEvent::Error(err));
+                    error = Some(err);
                 }
             }
         }
 
+        if open_started_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) && !got_async_done
+        {
+            error = Some("Timed out while opening the video".into());
+        }
+        if let Some(message) = error.filter(|_| generation != 0) {
+            teardown_pipeline(&mut active_pipe, &shared);
+            open_started_at = None;
+            push_event(&shared, generation, PlayerEvent::Error(message));
+            generation = 0;
+            continue;
+        }
+        if eos && active_pipe.is_some() {
+            push_event(&shared, generation, PlayerEvent::Eos);
+        }
         if got_async_done {
             if let Some(t0) = open_started_at.take() {
                 let ms = t0.elapsed().as_millis().max(1) as u64;
@@ -370,7 +441,7 @@ fn run_pipeline_actor(
                 };
                 let _ = pipe.set_state(target);
             }
-            push_event(&shared, PlayerEvent::Buffering(pct));
+            push_event(&shared, generation, PlayerEvent::Buffering(pct));
         }
 
         if let Some(play) = latest_play {
@@ -386,32 +457,29 @@ fn run_pipeline_actor(
 
         if let Some(new_rate) = latest_rate {
             current_rate = snap_speed(new_rate);
-            if let Some(ref pipe) = active_pipe {
-                if !apply_rate_seek(pipe, current_rate, None, &shared) {
-                    pending_rate_apply = true;
-                } else {
-                    pending_rate_apply = false;
-                }
-            }
-        } else if got_async_done && pending_rate_apply {
-            if let Some(ref pipe) = active_pipe {
-                if apply_rate_seek(pipe, current_rate, None, &shared) {
-                    pending_rate_apply = false;
-                }
-            }
+            pending_rate_apply = true;
         }
-
-        if let Some(target_secs) = latest_seek.or_else(|| {
-            if got_async_done {
-                pending_seek.take()
-            } else {
-                None
+        if let Some(ref pipe) = active_pipe {
+            // The cached position deliberately stops updating when the OSD hides.
+            if skip != 0.0 {
+                let pos = latest_seek
+                    .or(pending_seek)
+                    .or_else(|| {
+                        pipe.query_position::<gst::ClockTime>()
+                            .map(|v| v.nseconds() as f64 / 1e9)
+                    })
+                    .unwrap_or_else(|| shared.pos_ns.load(Ordering::Acquire) as f64 / 1e9);
+                latest_seek = Some(pos + skip);
             }
-        }) {
-            if let Some(ref pipe) = active_pipe {
-                if !apply_rate_seek(pipe, current_rate, Some(target_secs), &shared) {
-                    pending_seek = Some(target_secs);
-                }
+            if latest_seek.is_some() {
+                pending_seek = latest_seek;
+            }
+            if (latest_rate.is_some() || latest_seek.is_some() || got_async_done)
+                && (pending_rate_apply || pending_seek.is_some())
+                && apply_rate_seek(pipe, current_rate, pending_seek, &shared)
+            {
+                pending_seek = None;
+                pending_rate_apply = false;
             }
         }
 
@@ -452,7 +520,7 @@ fn run_pipeline_actor(
                 let (w, h) = update_caps_summary(&shared);
                 if w > 0 && h > 0 && !dims_emitted {
                     dims_emitted = true;
-                    push_event(&shared, PlayerEvent::VideoDimensions(w, h));
+                    push_event(&shared, generation, PlayerEvent::VideoDimensions(w, h));
                 }
                 if !vdec.is_empty() && w > 0 && shared.dur_ns.load(Ordering::Acquire) > 0 {
                     meta_resolved = true;
@@ -462,8 +530,7 @@ fn run_pipeline_actor(
     }
 }
 
-/// Non-blocking 0ms seek dispatch: uses `current_state()` instead of waiting 50ms in `state()`,
-/// and uses `KEY_UNIT | SNAP_NEAREST` for instant hardware keyframe scrubbing.
+/// Accurate seeks work within long GOPs where keyframe snapping can jump back to zero.
 fn apply_rate_seek(
     pipe: &gst::Pipeline,
     rate: f64,
@@ -475,16 +542,18 @@ fn apply_rate_seek(
         return false;
     }
     let target = match explicit_secs {
-        Some(s) => gst::ClockTime::from_nseconds((s.max(0.0) * 1e9) as u64),
-        None => pipe
-            .query_position::<gst::ClockTime>()
-            .unwrap_or_else(|| gst::ClockTime::from_nseconds(shared.pos_ns.load(Ordering::Acquire))),
+        Some(s) => {
+            let duration = shared.dur_ns.load(Ordering::Acquire) as f64 / 1e9;
+            let Some(seconds) = crate::core::playback::seek_target(s, duration) else {
+                return false;
+            };
+            gst::ClockTime::from_nseconds((seconds * 1e9) as u64)
+        }
+        None => pipe.query_position::<gst::ClockTime>().unwrap_or_else(|| {
+            gst::ClockTime::from_nseconds(shared.pos_ns.load(Ordering::Acquire))
+        }),
     };
-    let flags = if explicit_secs.is_some() {
-        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST
-    } else {
-        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
-    };
+    let flags = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
     if pipe
         .seek(
             rate,
@@ -503,9 +572,9 @@ fn apply_rate_seek(
     }
 }
 
-fn push_event(shared: &WorkerShared, ev: PlayerEvent) {
+fn push_event(shared: &WorkerShared, generation: u64, ev: PlayerEvent) {
     if let Ok(mut q) = shared.events.lock() {
-        q.push(ev);
+        q.push((generation, ev));
     }
     if !shared.event_wake_pending.swap(true, Ordering::AcqRel) {
         if let Ok(cb) = shared.on_event.lock() {
@@ -540,6 +609,7 @@ fn teardown_pipeline(active_pipe: &mut Option<gst::Pipeline>, shared: &WorkerSha
 
 fn build_and_start_pipeline(
     uri: &str,
+    generation: u64,
     cmd_tx: &mpsc::Sender<PipelineCmd>,
     shared: &Arc<WorkerShared>,
 ) -> Result<gst::Pipeline, String> {
@@ -599,10 +669,10 @@ fn build_and_start_pipeline(
                     src.set_property("blocksize", LOCAL_SSD_BLOCKSIZE_BYTES);
                 }
             } else {
-                if src.has_property("timeout") {
+                if src.has_property_with_type("timeout", u32::static_type()) {
                     src.set_property("timeout", 15u32);
                 }
-                if src.has_property("retries") {
+                if src.has_property_with_type("retries", i32::static_type()) {
                     src.set_property("retries", 2i32);
                 }
             }
@@ -635,7 +705,13 @@ fn build_and_start_pipeline(
             if let Some(q) = vqueue_weak.upgrade() {
                 if let Some(sink_pad) = q.static_pad("sink") {
                     if !sink_pad.is_linked() {
-                        let _ = pad.link(&sink_pad);
+                        if pad.link(&sink_pad).is_err() {
+                            gst::element_error!(
+                                q,
+                                gst::StreamError::Format,
+                                ("Unsupported video output format")
+                            );
+                        }
                     }
                 }
             }
@@ -647,33 +723,36 @@ fn build_and_start_pipeline(
     });
 
     if let Some(bus) = pipe.bus() {
-        let shared_bus = Arc::clone(shared);
         let cmd_tx = cmd_tx.clone();
         bus.set_sync_handler(move |_bus, msg| {
-            match msg.view() {
+            // Route through the actor so late messages never affect a newer URI.
+            let event = match msg.view() {
                 gst::MessageView::Error(err) => {
-                    push_event(
-                        &shared_bus,
-                        PlayerEvent::Error(format!("{} ({:?})", err.error(), err.debug())),
-                    );
+                    Some(BusEvent::Error(err.error().message().to_string()))
                 }
-                gst::MessageView::Eos(_) => {
-                    push_event(&shared_bus, PlayerEvent::Eos);
+                gst::MessageView::Eos(_) => Some(BusEvent::Eos),
+                gst::MessageView::Buffering(buf) => Some(BusEvent::Buffering(buf.percent())),
+                gst::MessageView::AsyncDone(_) => Some(BusEvent::AsyncDone),
+                gst::MessageView::StreamsSelected(selected)
+                    if !selected
+                        .streams()
+                        .any(|s| s.stream_type().contains(gst::StreamType::VIDEO)) =>
+                {
+                    Some(BusEvent::Error("No playable video track found".into()))
                 }
-                gst::MessageView::Buffering(buf) => {
-                    let _ = cmd_tx.send(PipelineCmd::Buffering(buf.percent()));
-                }
-                gst::MessageView::AsyncDone(_) => {
-                    let _ = cmd_tx.send(PipelineCmd::AsyncDone);
-                }
-                _ => {}
+                _ => None,
+            };
+            if let Some(e) = event {
+                let _ = cmd_tx.send(PipelineCmd::Bus(generation, e));
             }
             gst::BusSyncReply::Drop
         });
     }
 
-    pipe.set_state(gst::State::Playing)
-        .map_err(|e| format!("Failed to start GStreamer pipeline: {e}"))?;
+    if let Err(e) = pipe.set_state(gst::State::Playing) {
+        teardown_pipeline(&mut Some(pipe), shared);
+        return Err(format!("Could not start playback — {e}"));
+    }
 
     Ok(pipe)
 }
@@ -703,12 +782,22 @@ fn attach_audio_branch(pipe: &gst::Pipeline, src_pad: &gst::Pad, shared: &Worker
     else {
         return;
     };
-    let Ok(asink) = gst::ElementFactory::make("pipewiresink")
+    let sink = if std::env::var_os("VIDEO_PLAYER_TEST_SILENT").is_some() {
+        "fakesink"
+    } else {
+        "pipewiresink"
+    };
+    let Ok(asink) = gst::ElementFactory::make(sink)
         .build()
         .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
     else {
         return;
     };
+    // An unsynchronized sink can consume the audio queue before video pauses,
+    // leaving the pipeline waiting indefinitely for another audio preroll.
+    if sink == "fakesink" {
+        asink.set_property("sync", true);
+    }
     if asink.has_property("enable-last-sample") {
         asink.set_property("enable-last-sample", false);
     }

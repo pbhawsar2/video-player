@@ -285,58 +285,69 @@ fn read_trimmed(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-/// Lock-free / cached telemetry readout safe to run on the GTK main thread.
+/// Synchronous snapshot for command-line reports.
 pub fn collect_telemetry(engine: &PlayerEngine, cpu_sampler: &mut CpuSampler) -> PlaybackTelemetry {
-    let (battery_watts, battery_status) = read_battery_info();
+    telemetry_task(engine)(cpu_sampler)
+}
+
+/// Keep GTK's paintable on its own thread. Only the independent GStreamer
+/// element and plain metadata may cross over to the sensor worker.
+pub fn telemetry_task(
+    engine: &PlayerEngine,
+) -> impl FnOnce(&mut CpuSampler) -> PlaybackTelemetry + Send + 'static {
     let (vdec, adec) = engine.decoders_snapshot();
     let caps = engine.caps_snapshot();
-    let sink = engine.video_sink();
+    let sink = engine.video_sink().clone();
+    let open_ready_ms = engine.open_ready_ms();
 
-    let mut t = PlaybackTelemetry {
-        nvidia_rtd3: read_nvidia_rtd3_status(),
-        amd_status: read_amd_status(),
-        battery_watts,
-        battery_status,
-        fan_rpm: read_fan_rpm(),
-        rss_mib: read_rss_mib(),
-        cpu_percent: 0.0,
-        read_syscalls: read_io_syscalls(),
-        open_ready_ms: engine.open_ready_ms(),
-        decoder_name: vdec,
-        audio_decoder_name: adec,
-        memory_path: if caps.memory_path.is_empty() {
-            "none".into()
-        } else {
-            caps.memory_path
-        },
-        drm_format: if caps.drm_format.is_empty() {
-            "-".into()
-        } else {
-            caps.drm_format
-        },
-        resolution: if caps.resolution.is_empty() {
-            "-".into()
-        } else {
-            caps.resolution
-        },
-        ..Default::default()
-    };
+    move |cpu_sampler| {
+        let (battery_watts, battery_status) = read_battery_info();
+        let mut t = PlaybackTelemetry {
+            nvidia_rtd3: read_nvidia_rtd3_status(),
+            amd_status: read_amd_status(),
+            battery_watts,
+            battery_status,
+            fan_rpm: read_fan_rpm(),
+            rss_mib: read_rss_mib(),
+            cpu_percent: 0.0,
+            read_syscalls: read_io_syscalls(),
+            open_ready_ms,
+            decoder_name: vdec,
+            audio_decoder_name: adec,
+            memory_path: if caps.memory_path.is_empty() {
+                "none".into()
+            } else {
+                caps.memory_path
+            },
+            drm_format: if caps.drm_format.is_empty() {
+                "-".into()
+            } else {
+                caps.drm_format
+            },
+            resolution: if caps.resolution.is_empty() {
+                "-".into()
+            } else {
+                caps.resolution
+            },
+            ..Default::default()
+        };
 
-    if sink.has_property("stats") {
-        let stats = sink.property::<gst::Structure>("stats");
-        t.fps_avg = stats.get::<f64>("average-rate").unwrap_or(0.0);
-        t.rendered_frames = stats.get::<u64>("rendered").unwrap_or(0);
-        t.dropped_frames = stats.get::<u64>("dropped").unwrap_or(0);
+        if sink.has_property("stats") {
+            let stats = sink.property::<gst::Structure>("stats");
+            t.fps_avg = stats.get::<f64>("average-rate").unwrap_or(0.0);
+            t.rendered_frames = stats.get::<u64>("rendered").unwrap_or(0);
+            t.dropped_frames = stats.get::<u64>("dropped").unwrap_or(0);
+        }
+
+        let (cpu_pct, measured_fps) = cpu_sampler.sample(t.rendered_frames);
+        t.cpu_percent = cpu_pct;
+        t.cpu_threads = cpu_sampler.num_cpus();
+        if !t.fps_avg.is_finite() || t.fps_avg < 1.0 {
+            t.fps_avg = measured_fps;
+        }
+
+        t
     }
-
-    let (cpu_pct, measured_fps) = cpu_sampler.sample(t.rendered_frames);
-    t.cpu_percent = cpu_pct;
-    t.cpu_threads = cpu_sampler.num_cpus();
-    if t.fps_avg < 1.0 && measured_fps > 0.0 {
-        t.fps_avg = measured_fps;
-    }
-
-    t
 }
 
 #[cfg(test)]

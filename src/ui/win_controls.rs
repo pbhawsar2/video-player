@@ -25,8 +25,8 @@ where
     F: Fn() + 'static,
 {
     let da = gtk4::DrawingArea::builder()
-        .content_width(spx(26.0, scale))
-        .content_height(spx(24.0, scale))
+        .content_width(spx(27.0, scale))
+        .content_height(spx(25.0, scale))
         .focusable(false)
         .can_focus(false)
         .build();

@@ -1,6 +1,8 @@
 pub mod theme;
 pub mod win_controls;
 
+use self::theme::{build_css, spx};
+use self::win_controls::{WinCtrlKind, make_win_ctrl_button};
 use crate::config::{AppConfig, SPEED_PRESETS, clamp_scale, snap_speed};
 use crate::core::playback::{fmt_time, speed_label};
 use crate::hw_policy::{DisplayTopology, GpuRoute};
@@ -8,8 +10,6 @@ use crate::pipeline::{PlayerEngine, PlayerEvent};
 use crate::telemetry::{
     CpuSampler, PlaybackTelemetry, collect_telemetry, read_battery_info, read_nvidia_rtd3_status,
 };
-use self::theme::{build_css, spx};
-use self::win_controls::{WinCtrlKind, make_win_ctrl_button};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -26,7 +26,7 @@ const APP_ID: &str = "io.github.videoplayer.App";
 
 #[derive(Clone)]
 pub struct LaunchOptions {
-    pub initial_input: Option<String>,
+    pub initial_input: Vec<String>,
     pub show_hud: bool,
     pub auto_quit_secs: Option<u64>,
     pub ui_scale: Option<f64>,
@@ -38,10 +38,15 @@ pub struct LaunchOptions {
 #[derive(Clone)]
 struct WindowSession {
     window: adw::ApplicationWindow,
-    open_uri: Rc<dyn Fn(String)>,
+    open_files: Rc<dyn Fn(Vec<String>)>,
+}
+
+thread_local! {
+    static STRESS_PASSED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run_gui(opts: LaunchOptions) -> glib::ExitCode {
+    STRESS_PASSED.set(false);
     let isolated_cli = opts.auto_quit_secs.is_some()
         || opts.test_stress
         || opts.ui_scale.is_some()
@@ -85,23 +90,24 @@ pub fn run_gui(opts: LaunchOptions) -> glib::ExitCode {
             }
             if let Some(ref sess) = *slot.borrow() {
                 sess.window.present();
-                if let Some(first) = files.first() {
-                    (sess.open_uri)(first.uri().to_string());
-                }
+                (sess.open_files)(files.iter().map(|f| f.uri().to_string()).collect());
             }
         });
     }
 
     let mut gtk_args: Vec<String> = vec!["video-player".into()];
-    if let Some(ref raw) = opts.initial_input {
-        if let Ok(uri) = normalize_media_uri(raw) {
-            gtk_args.push(uri);
-        } else {
-            gtk_args.push(raw.clone());
-        }
-    }
+    gtk_args.extend(
+        opts.initial_input
+            .iter()
+            .map(|raw| gio::File::for_commandline_arg(raw).uri().to_string()),
+    );
 
-    app.run_with_args(&gtk_args)
+    let status = app.run_with_args(&gtk_args);
+    if opts.test_stress && !STRESS_PASSED.get() {
+        glib::ExitCode::FAILURE
+    } else {
+        status
+    }
 }
 
 fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
@@ -130,19 +136,39 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
 
     let init_vol = config.borrow().volume;
     let init_spd = config.borrow().playback_speed;
-    let engine = Rc::new(
-        PlayerEngine::new(init_vol, init_spd).expect("GStreamer gtk4paintablesink unavailable"),
-    );
-
+    let is_test_session = opts.test_stress || opts.auto_quit_secs.is_some();
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Video Player")
+        .title("Videos")
         .default_width(spx(1080.0, current_scale.get()))
         .default_height(spx(608.0, current_scale.get()))
         .build();
     window.set_size_request(560, 340);
     window.add_css_class("root-canvas");
 
+    let engine = match PlayerEngine::new(init_vol, init_spd) {
+        Ok(engine) => Rc::new(engine),
+        Err(err) => {
+            eprintln!("{err}");
+            let status = adw::StatusPage::builder()
+                .icon_name("dialog-error-symbolic")
+                .title("Video playback is unavailable")
+                .description("Install the GStreamer GTK 4 paintable sink and restart Videos.")
+                .build();
+            let page = adw::ToolbarView::new();
+            page.add_top_bar(&adw::HeaderBar::new());
+            page.set_content(Some(&status));
+            window.set_content(Some(&page));
+            if is_test_session {
+                let win = window.clone();
+                glib::idle_add_local_once(move || win.close());
+            }
+            return WindowSession {
+                window,
+                open_files: Rc::new(|_| {}),
+            };
+        }
+    };
     let is_fullscreen = Rc::new(Cell::new(false));
     let has_media = Rc::new(Cell::new(false));
 
@@ -157,7 +183,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     app_icon.set_pixel_size(spx(20.0, current_scale.get()));
     app_icon.set_valign(gtk4::Align::Center);
 
-    let brand_lbl = gtk4::Label::new(Some("Video Player"));
+    let brand_lbl = gtk4::Label::new(Some("Videos"));
     brand_lbl.add_css_class("brand-title");
     brand_lbl.set_hexpand(false);
     brand_lbl.set_valign(gtk4::Align::BaselineCenter);
@@ -286,11 +312,11 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let welcome_icon = gtk4::Image::from_icon_name(APP_ID);
     welcome_icon.set_pixel_size(spx(54.0, current_scale.get()));
 
-    let welcome_title = gtk4::Label::new(Some("Video Player"));
+    let welcome_title = gtk4::Label::new(Some("Videos"));
     welcome_title.add_css_class("welcome-title");
 
     let welcome_sub = gtk4::Label::new(Some(
-        "AMD VA-API zero-copy playback · Drop a video or click Open",
+        "Drop a video here or open several to play them in order.",
     ));
     welcome_sub.add_css_class("welcome-sub");
     welcome_sub.set_wrap(true);
@@ -364,6 +390,9 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     status_banner.set_halign(gtk4::Align::Center);
     status_banner.set_valign(gtk4::Align::Center);
     status_banner.set_wrap(true);
+    status_banner.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    status_banner.set_justify(gtk4::Justification::Center);
+    status_banner.set_can_target(false);
     status_banner.set_max_width_chars(56);
     status_banner.set_visible(false);
 
@@ -403,8 +432,13 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         speed_popover_row.append(&b);
         speed_btns.push((spd, b));
     }
+    let repeat = gtk4::CheckButton::with_label("Repeat current video");
+    repeat.set_tooltip_text(Some("Loop this video (R)"));
+    let playback_options = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    playback_options.append(&speed_popover_row);
+    playback_options.append(&repeat);
     let speed_popover = gtk4::Popover::builder()
-        .child(&speed_popover_row)
+        .child(&playback_options)
         .position(gtk4::PositionType::Top)
         .has_arrow(false)
         .build();
@@ -416,7 +450,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         .direction(gtk4::ArrowType::Up)
         .valign(gtk4::Align::Center)
         .focus_on_click(false)
-        .tooltip_text("Playback speed (1x / 1.25x / 1.5x / 2x)")
+        .tooltip_text("Playback speed and repeat")
         .build();
     speed_menu_btn.add_css_class("vp-speed");
 
@@ -429,7 +463,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let vol_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.5, 0.05);
     vol_scale.add_css_class("vol-bar");
     vol_scale.set_draw_value(false);
-    vol_scale.set_width_request(spx(54.0, current_scale.get()));
+    vol_scale.set_width_request(spx(80.0, current_scale.get()));
     vol_scale.set_focusable(false);
     vol_scale.set_valign(gtk4::Align::Center);
     vol_scale.set_value(init_vol);
@@ -446,13 +480,36 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     bottom_bar.set_margin_bottom(10);
     bottom_bar.set_margin_start(12);
     bottom_bar.set_margin_end(12);
+    let prev_btn = gtk4::Button::from_icon_name("media-skip-backward-symbolic");
+    let next_btn = gtk4::Button::from_icon_name("media-skip-forward-symbolic");
+    for (b, label) in [
+        (&prev_btn, "Previous video (Page Up)"),
+        (&next_btn, "Next video (Page Down)"),
+    ] {
+        b.add_css_class("osd-icon-btn");
+        b.set_tooltip_text(Some(label));
+        b.set_focus_on_click(false);
+        b.set_visible(false);
+    }
+    bottom_bar.append(&prev_btn);
     bottom_bar.append(&play_btn);
+    bottom_bar.append(&next_btn);
     bottom_bar.append(&seek_scale);
     bottom_bar.append(&time_label);
     bottom_bar.append(&speed_menu_btn);
     bottom_bar.append(&mute_btn);
     bottom_bar.append(&vol_scale);
     bottom_bar.append(&fs_bot_btn);
+
+    // Reserve space for a usable seek target in narrow windows and queues.
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        590.0 * current_scale.get(),
+        adw::LengthUnit::Px,
+    ));
+    narrow.add_setter(&vol_scale, "visible", Some(&false.to_value()));
+    narrow.add_setter(&bottom_bar, "spacing", Some(&4_i32.to_value()));
+    window.add_breakpoint(narrow);
 
     let bot_rev = gtk4::Revealer::builder()
         .transition_type(gtk4::RevealerTransitionType::SlideUp)
@@ -499,7 +556,10 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let root_overlay = gtk4::Overlay::new();
     root_overlay.set_child(Some(&main_stack));
     root_overlay.add_overlay(&header_rev);
-    window.set_content(Some(&root_overlay));
+    let toast = adw::ToastOverlay::new();
+    toast.set_child(Some(&root_overlay));
+    window.set_content(Some(&toast));
+    let queue = Rc::new(RefCell::new(crate::core::playback::PlayQueue::default()));
 
     // Shared state
     let seek_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
@@ -637,7 +697,9 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             let mut cfg = cfg_rc.borrow_mut();
             if (cfg.playback_speed - snapped).abs() > 0.01 {
                 cfg.playback_speed = snapped;
-                let _ = cfg.save();
+                if !is_test_session {
+                    let _ = cfg.save();
+                }
             }
         })
     };
@@ -650,9 +712,6 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
 
     // Open media URI closure — dispatches `eng.open(&uri)` FIRST so AMD VCN preroll starts
     // immediately in parallel with GTK UI updates, and defers config disk write to idle.
-    let refresh_recents_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-    let is_test_session = opts.test_stress || opts.auto_quit_secs.is_some();
-
     let open_media_uri: Rc<dyn Fn(String)> = {
         let eng = Rc::clone(&engine);
         let win = window.clone();
@@ -667,20 +726,43 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let has_media = Rc::clone(&has_media);
         let is_eos = Rc::clone(&is_eos);
         let update_inhibit = Rc::clone(&update_inhibit);
-        let cfg_rc = Rc::clone(&config);
         let show_bar = Rc::clone(&show_playback_bar);
-        let recents_cb = Rc::clone(&refresh_recents_slot);
+        let pending = seek_debounce.clone();
+        let seeking = seeking_until.clone();
+        let queue = queue.clone();
+        let prev = prev_btn.clone();
+        let next = next_btn.clone();
+        let started = Rc::new(Cell::new(0_u64));
 
         Rc::new(move |raw_input: String| {
-            let uri = match normalize_media_uri(&raw_input) {
-                Ok(u) => u,
-                Err(err) => {
-                    status_banner.set_text(&err);
-                    status_banner.set_visible(true);
-                    main_stack.set_visible_child_name("player");
-                    return;
+            if let Some(id) = pending.borrow_mut().take() {
+                id.remove();
+            }
+            seeking.set(None);
+            let uri = raw_input;
+            let (index, total) = queue.borrow().position();
+            prev.set_visible(total > 1);
+            next.set_visible(total > 1);
+            prev.set_sensitive(index > 1);
+            next.set_sensitive(index < total);
+            play_btn.set_sensitive(true);
+            seek_scale.set_sensitive(false);
+            status_banner.remove_css_class("error-banner");
+            let ticket = started.get().wrapping_add(1);
+            started.set(ticket);
+            let stamp = started.clone();
+            let banner = status_banner.clone();
+            let player = eng.clone();
+            glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                if stamp.get() == ticket
+                    && player.open_ready_ms() == 0
+                    && player.is_playing()
+                    && !banner.is_visible()
+                {
+                    banner.set_text("Opening video…");
+                    banner.set_visible(true);
                 }
-            };
+            });
 
             // 1. Kick off GStreamer + AMD VCN hardware decode immediately on actor thread
             let open_res = eng.open(&uri);
@@ -688,9 +770,14 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             // 2. Update UI labels while hardware prerolls in parallel
             let label_name = display_name_for_media(&uri);
             status_banner.set_visible(false);
-            now_playing_lbl.set_text(&label_name);
+            let title = if total > 1 {
+                format!("{index} / {total}   ·   {label_name}")
+            } else {
+                label_name.clone()
+            };
+            now_playing_lbl.set_text(&title);
             header_box.add_css_class("playing-hdr");
-            win.set_title(Some(&format!("{label_name} — Video Player")));
+            win.set_title(Some(&format!("{label_name} — Videos")));
             main_stack.set_visible_child_name("player");
             seek_scale.set_value(0.0);
             time_label.set_text("00:00 / 00:00");
@@ -705,25 +792,6 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                     // bezel-less top edge; show only the bottom playback bar.
                     header_rev.set_reveal_child(false);
                     show_bar();
-
-                    if !is_test_session {
-                        let cfg_rc = Rc::clone(&cfg_rc);
-                        let recents_cb = Rc::clone(&recents_cb);
-                        let uri_clone = uri.clone();
-                        glib::idle_add_local_once(move || {
-                            if let Some(local_path) =
-                                gio::File::for_uri(&uri_clone).path().filter(|p| p.is_file())
-                            {
-                                let mut cfg = cfg_rc.borrow_mut();
-                                cfg.push_recent(&local_path.display().to_string());
-                                let _ = cfg.save();
-                                drop(cfg);
-                                if let Some(ref refresh) = *recents_cb.borrow() {
-                                    refresh();
-                                }
-                            }
-                        });
-                    }
                 }
                 Err(err) => {
                     has_media.set(false);
@@ -737,10 +805,60 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         })
     };
 
+    let step: Rc<dyn Fn(isize) -> bool> = {
+        let queue = queue.clone();
+        let play = open_media_uri.clone();
+        Rc::new(move |by| {
+            let Some(uri) = queue.borrow_mut().step(by) else {
+                return false;
+            };
+            play(uri);
+            true
+        })
+    };
+    for (button, by) in [(&prev_btn, -1), (&next_btn, 1)] {
+        let step = step.clone();
+        button.connect_clicked(move |_| {
+            step(by);
+        });
+    }
+    let open_files: Rc<dyn Fn(Vec<String>)> = {
+        let step = step.clone();
+        let queue = queue.clone();
+        let toast = toast.clone();
+        Rc::new(move |inputs| {
+            let mut items = Vec::new();
+            let mut errors = Vec::new();
+            for raw in inputs {
+                match normalize_media_uri(&raw) {
+                    Ok(uri) => items.push(uri),
+                    Err(e) => errors.push(e),
+                }
+            }
+            if !errors.is_empty() {
+                let msg = if errors.len() == 1 {
+                    errors.remove(0)
+                } else {
+                    format!("Skipped {} unavailable files", errors.len())
+                };
+                eprintln!("Could not open selection — {msg}");
+                toast.add_toast(adw::Toast::new(&msg));
+            }
+            if !items.is_empty() {
+                queue.borrow_mut().replace(items);
+                step(0);
+            }
+        })
+    };
+    let open_one: Rc<dyn Fn(String)> = {
+        let open = open_files.clone();
+        Rc::new(move |raw| open(vec![raw]))
+    };
+
     let populate_recents: Rc<dyn Fn()> = {
         let recent_box = recent_box.clone();
         let cfg_rc = Rc::clone(&config);
-        let open_cb = Rc::clone(&open_media_uri);
+        let open_cb = Rc::clone(&open_files);
         Rc::new(move || {
             while let Some(child) = recent_box.first_child() {
                 recent_box.remove(&child);
@@ -774,18 +892,17 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                     lbl.set_xalign(0.0);
                 }
                 let cb = Rc::clone(&open_cb);
-                btn.connect_clicked(move |_| cb(path.clone()));
+                btn.connect_clicked(move |_| cb(vec![path.clone()]));
                 recent_box.append(&btn);
             }
         })
     };
-    *refresh_recents_slot.borrow_mut() = Some(Rc::clone(&populate_recents));
     populate_recents();
 
     // Native FileDialog picker (Ctrl+O / Open)
     let trigger_open_dialog = {
         let win = window.clone();
-        let open_cb = Rc::clone(&open_media_uri);
+        let open_cb = Rc::clone(&open_files);
         Rc::new(move || {
             let vid_filter = gtk4::FileFilter::new();
             vid_filter.set_name(Some("Video Files"));
@@ -807,9 +924,13 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                 .build();
 
             let cb = Rc::clone(&open_cb);
-            dialog.open(Some(&win), None::<&gio::Cancellable>, move |res| {
-                if let Ok(file) = res {
-                    cb(file.uri().to_string());
+            dialog.open_multiple(Some(&win), None::<&gio::Cancellable>, move |res| {
+                if let Ok(files) = res {
+                    cb(files
+                        .iter::<gio::File>()
+                        .flatten()
+                        .map(|f| f.uri().to_string())
+                        .collect());
                 }
             });
         })
@@ -827,15 +948,11 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     // Telemetry HUD Toggle
     let toggle_hud = {
         let hud = hud_label.clone();
-        let eng = Rc::clone(&engine);
-        let cpu = Rc::clone(&cpu_sampler);
         let wake = Rc::clone(&wake_ui_timer);
         Rc::new(move || {
             let next = !hud.is_visible();
             hud.set_visible(next);
             if next {
-                let t = collect_telemetry(&eng, &mut cpu.borrow_mut());
-                hud.set_text(&format_hud(&t));
                 wake();
             }
         })
@@ -933,6 +1050,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let eng = Rc::clone(&engine);
         let has_media = Rc::clone(&has_media);
         let show_bar = Rc::clone(&show_playback_bar);
+        let eos = is_eos.clone();
         let seek_scroll = gtk4::EventControllerScroll::new(
             gtk4::EventControllerScrollFlags::VERTICAL
                 | gtk4::EventControllerScrollFlags::HORIZONTAL,
@@ -948,9 +1066,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             } else {
                 return glib::Propagation::Proceed;
             };
-            let (pos, dur) = eng.position_and_duration_secs();
-            let next = (pos + step).clamp(0.0, dur.max(pos + step).max(0.0));
-            eng.seek_secs(next);
+            eos.set(false);
+            eng.skip_secs(step);
             show_bar();
             glib::Propagation::Stop
         });
@@ -1074,9 +1191,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             let slot = Rc::clone(&tap_timer);
             let id = glib::timeout_add_local_once(Duration::from_millis(220), move || {
                 *slot.borrow_mut() = None;
-                let any_visible = bot_rev.reveals_child()
-                    || header_rev.reveals_child()
-                    || hud_label.is_visible();
+                let any_visible =
+                    bot_rev.reveals_child() || header_rev.reveals_child() || hud_label.is_visible();
                 if any_visible {
                     hide_all(true);
                 } else {
@@ -1158,12 +1274,12 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     root_overlay.add_controller(motion);
 
     // Drag-and-Drop anywhere onto Window
-    let drop_target = gtk4::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+    let drop_target = gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     {
-        let open_cb = Rc::clone(&open_media_uri);
+        let open_cb = Rc::clone(&open_files);
         drop_target.connect_drop(move |_, val, _, _| {
-            if let Ok(file) = val.get::<gio::File>() {
-                open_cb(file.uri().to_string());
+            if let Ok(list) = val.get::<gdk::FileList>() {
+                open_cb(list.files().iter().map(|f| f.uri().to_string()).collect());
                 return true;
             }
             false
@@ -1183,10 +1299,12 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             current_scale.set(clamped);
             css.load_from_string(&build_css(clamped));
             ic.set_pixel_size(spx(20.0, clamped));
-            vs.set_width_request(spx(54.0, clamped));
+            vs.set_width_request(spx(80.0, clamped));
             let mut cfg = cfg_rc.borrow_mut();
             cfg.ui_scale = clamped;
-            let _ = cfg.save();
+            if !is_test_session {
+                let _ = cfg.save();
+            }
         })
     };
 
@@ -1208,6 +1326,9 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let is_fs = Rc::clone(&is_fullscreen);
         let win = window.clone();
 
+        let eos = is_eos.clone();
+        let repeat = repeat.clone();
+        let step = step.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, state| {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             if ctrl {
@@ -1260,7 +1381,25 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             }
 
             match key {
-                gdk::Key::space | gdk::Key::k | gdk::Key::K => {
+                gdk::Key::Page_Up
+                | gdk::Key::Page_Down
+                | gdk::Key::AudioNext
+                | gdk::Key::AudioPrev => {
+                    step(
+                        if matches!(key, gdk::Key::Page_Down | gdk::Key::AudioNext) {
+                            1
+                        } else {
+                            -1
+                        },
+                    );
+                    glib::Propagation::Stop
+                }
+                gdk::Key::r | gdk::Key::R => {
+                    repeat.set_active(!repeat.is_active());
+                    show_bar();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::space | gdk::Key::k | gdk::Key::K | gdk::Key::AudioPlay => {
                     toggle_play();
                     glib::Propagation::Stop
                 }
@@ -1268,16 +1407,27 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                     toggle_mute();
                     glib::Propagation::Stop
                 }
-                gdk::Key::Home | gdk::Key::_0 => {
-                    eng.seek_secs(0.0);
+                gdk::Key::Home
+                | gdk::Key::_0
+                | gdk::Key::_1
+                | gdk::Key::_2
+                | gdk::Key::_3
+                | gdk::Key::_4
+                | gdk::Key::_5
+                | gdk::Key::_6
+                | gdk::Key::_7
+                | gdk::Key::_8
+                | gdk::Key::_9 => {
+                    let digit = key.to_unicode().and_then(|c| c.to_digit(10)).unwrap_or(0);
+                    eos.set(false);
+                    eng.seek_secs(eng.position_and_duration_secs().1 * digit as f64 / 10.0);
                     show_bar();
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left | gdk::Key::Right => {
                     let delta = if key == gdk::Key::Left { -5.0 } else { 5.0 };
-                    let (pos, dur) = eng.position_and_duration_secs();
-                    let next = (pos + delta).clamp(0.0, dur.max(pos + delta).max(0.0));
-                    eng.seek_secs(next);
+                    eos.set(false);
+                    eng.skip_secs(delta);
                     show_bar();
                     glib::Propagation::Stop
                 }
@@ -1287,9 +1437,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                     } else {
                         10.0
                     };
-                    let (pos, dur) = eng.position_and_duration_secs();
-                    let next = (pos + delta).clamp(0.0, dur.max(pos + delta).max(0.0));
-                    eng.seek_secs(next);
+                    eos.set(false);
+                    eng.skip_secs(delta);
                     show_bar();
                     glib::Propagation::Stop
                 }
@@ -1323,7 +1472,34 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     // =========================================================================
     // Event-Driven Pipeline Drain (0 ms latency) + 0 Hz Idle OSD/HUD Timer
     // =========================================================================
+    {
+        let speed = speed_menu_btn.clone();
+        let toast = toast.clone();
+        repeat.connect_toggled(move |b| {
+            let active = b.is_active();
+            if active {
+                speed.add_css_class("looping");
+            } else {
+                speed.remove_css_class("looping");
+            }
+            toast.add_toast(adw::Toast::new(if active {
+                "Repeat on"
+            } else {
+                "Repeat off"
+            }));
+        });
+    }
+
     let drain_pipeline_events: Rc<dyn Fn()> = {
+        let has_media = has_media.clone();
+        let show = show_all_controls.clone();
+        let step = step.clone();
+        let repeat = repeat.clone();
+        let seek = seek_scale.clone();
+        let queue = queue.clone();
+        let toast = toast.clone();
+        let cfg = config.clone();
+        let refresh = populate_recents.clone();
         let eng = Rc::clone(&engine);
         let win = window.clone();
         let status_banner = status_banner.clone();
@@ -1334,12 +1510,35 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             for ev in eng.drain_events() {
                 match ev {
                     PlayerEvent::Error(e) => {
-                        status_banner.set_text(&format!("Playback error: {e}"));
+                        eprintln!("Playback error — {e}");
+                        eng.stop();
+                        inhibit(false);
+                        if step(1) {
+                            toast.add_toast(adw::Toast::new("Skipped an unplayable video"));
+                            break;
+                        }
+                        has_media.set(false);
+                        play_btn.set_sensitive(false);
+                        seek.set_sensitive(false);
+                        show();
+                        status_banner.add_css_class("error-banner");
+                        status_banner.set_text(&format!(
+                            "Could not play this video\n{e}\nPress Ctrl+O to choose another file."
+                        ));
                         status_banner.set_visible(true);
                         play_btn.set_icon_name("media-playback-start-symbolic");
-                        inhibit(false);
+                        break;
                     }
                     PlayerEvent::Eos => {
+                        if repeat.is_active() {
+                            eng.seek_secs(0.0);
+                            eng.set_playing(true);
+                            break;
+                        }
+                        if step(1) {
+                            break;
+                        }
+                        show();
                         is_eos.set(true);
                         eng.set_playing(false);
                         play_btn.set_icon_name("media-playback-start-symbolic");
@@ -1354,6 +1553,20 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                         }
                     }
                     PlayerEvent::VideoDimensions(vw, vh) => {
+                        if status_banner.text() == "Opening video…" {
+                            status_banner.set_visible(false);
+                        }
+                        if !is_test_session {
+                            let path = queue
+                                .borrow()
+                                .current()
+                                .and_then(|u| gio::File::for_uri(u).path());
+                            if let Some(path) = path.as_deref().and_then(|p| p.to_str()) {
+                                cfg.borrow_mut().push_recent(path);
+                                let _ = cfg.borrow().save();
+                                refresh();
+                            }
+                        }
                         // Auto-fit window height to the video's native aspect ratio so
                         // there are zero black bars/bezels around the video frame!
                         if !is_test_session
@@ -1363,8 +1576,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                             && vh > 0
                         {
                             let cur_w = win.width().max(560);
-                            let fit_h =
-                                ((cur_w as f64 * vh as f64) / vw as f64).round() as i32;
+                            let fit_h = ((cur_w as f64 * vh as f64) / vw as f64).round() as i32;
                             win.set_default_size(cur_w, fit_h.clamp(340, 1020));
                         }
                     }
@@ -1375,19 +1587,16 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
 
     // Wake GTK main loop immediately on GStreamer actor/bus events (0 Hz when idle)
     {
-        let main_ctx = glib::MainContext::default();
-        let drain_weak = Rc::downgrade(&drain_pipeline_events);
-        // Send-safe wakeup via MainContext::invoke on the GTK main thread
-        let drain_ptr = Box::into_raw(Box::new(drain_weak)) as usize;
-        // Keep a strong ref alive in the window lifecycle via closure below
+        let (wake, rx) = async_channel::bounded(1);
+        let weak = Rc::downgrade(&drain_pipeline_events);
         engine.set_event_callback(move || {
-            main_ctx.invoke(move || {
-                // SAFETY: Always executes on GTK main thread; `drain_weak` only upgrades while window lives.
-                let weak = unsafe { &*(drain_ptr as *const std::rc::Weak<dyn Fn()>) };
-                if let Some(f) = weak.upgrade() {
-                    f();
-                }
-            });
+            let _ = wake.try_send(());
+        });
+        glib::spawn_future_local(async move {
+            while rx.recv().await.is_ok() {
+                let Some(drain) = weak.upgrade() else { break };
+                drain();
+            }
         });
     }
 
@@ -1407,7 +1616,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let hide_all = Rc::clone(&hide_all_controls);
         let act = Rc::clone(&last_activity_tick);
         let hdiv = Rc::clone(&header_tick_div);
-        let cpu_sampler = Rc::clone(&cpu_sampler);
+        let sampler = Rc::new(Cell::new(Some(CpuSampler::new())));
         let stats_btn = stats_btn.clone();
         let has_media = Rc::clone(&has_media);
         let speed_popover = speed_popover.clone();
@@ -1429,7 +1638,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             let hide_all = Rc::clone(&hide_all);
             let act = Rc::clone(&act);
             let hdiv = Rc::clone(&hdiv);
-            let cpu_sampler = Rc::clone(&cpu_sampler);
+            let sampler = sampler.clone();
             let stats_btn = stats_btn.clone();
             let has_media = Rc::clone(&has_media);
             let speed_popover = speed_popover.clone();
@@ -1437,8 +1646,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             glib::timeout_add_local(Duration::from_millis(250), move || {
                 drain_ev();
 
-                let osd_active = has_media.get()
-                    && (bot_rev.reveals_child() || header_rev.reveals_child());
+                let osd_active =
+                    has_media.get() && (bot_rev.reveals_child() || header_rev.reveals_child());
                 let need_hud = hud_label.is_visible();
 
                 // Auto-hide controls after 2.0s idle while playing (keep open if speed popover open)
@@ -1454,8 +1663,10 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                 let is_seeking = seeking_until
                     .get()
                     .is_some_and(|until| Instant::now() < until);
-                if has_media.get() && bot_rev.is_visible() && bot_rev.reveals_child() && !is_seeking {
+                if has_media.get() && bot_rev.is_visible() && bot_rev.reveals_child() && !is_seeking
+                {
                     let (pos, dur) = eng.position_and_duration_secs();
+                    seek_scale.set_sensitive(dur > 0.1);
                     if dur > 0.1 {
                         seek_scale.set_range(0.0, dur);
                         seek_scale.set_value(pos);
@@ -1467,34 +1678,49 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                 hdiv.set(div);
                 let need_chip =
                     header_rev.is_visible() && header_rev.reveals_child() && (div % 10 == 0);
-                if need_hud || need_chip {
-                    let t = collect_telemetry(&eng, &mut cpu_sampler.borrow_mut());
-                    if need_hud {
-                        hud_label.set_text(&format_hud(&t));
-                    }
-                    if need_chip {
-                        let w_str = t
-                            .battery_watts
-                            .map(|w| format!("{w:.1}W"))
-                            .unwrap_or_else(|| "AC".into());
-                        let dec = if t.decoder_name == "idle" {
-                            if route == GpuRoute::AmdIgpuOnly {
-                                "VCN".into()
-                            } else {
-                                "NVDEC".into()
-                            }
-                        } else {
-                            short_codec_label(&t.decoder_name).to_string()
+                if (need_hud || need_chip)
+                    && let Some(mut cpu) = sampler.take()
+                {
+                    // Limit to one in-flight read. Sink stats can block during
+                    // preroll, and laptop sensors may wait on firmware.
+                    let task = crate::telemetry::telemetry_task(&eng);
+                    let slot = sampler.clone();
+                    let hud_label = hud_label.clone();
+                    let stats_btn = stats_btn.clone();
+                    glib::spawn_future_local(async move {
+                        let result = gio::spawn_blocking(move || (task(&mut cpu), cpu)).await;
+                        let Ok((t, cpu)) = result else {
+                            slot.set(Some(CpuSampler::new()));
+                            return;
                         };
-                        stats_btn.set_label(&format!("{dec} · {w_str}"));
-                        stats_btn.remove_css_class("emerald-chip");
-                        stats_btn.remove_css_class("amber-chip");
-                        stats_btn.add_css_class(if t.nvidia_rtd3 == "suspended" {
-                            "emerald-chip"
-                        } else {
-                            "amber-chip"
-                        });
-                    }
+                        slot.set(Some(cpu));
+                        if need_hud && hud_label.is_visible() {
+                            hud_label.set_text(&format_hud(&t));
+                        }
+                        if need_chip && stats_btn.is_visible() {
+                            let w_str = t
+                                .battery_watts
+                                .map(|w| format!("{w:.1}W"))
+                                .unwrap_or_else(|| "AC".into());
+                            let dec = if t.decoder_name == "idle" {
+                                if route == GpuRoute::AmdIgpuOnly {
+                                    "VCN".into()
+                                } else {
+                                    "NVDEC".into()
+                                }
+                            } else {
+                                short_codec_label(&t.decoder_name).to_string()
+                            };
+                            stats_btn.set_label(&format!("{dec} · {w_str}"));
+                            stats_btn.remove_css_class("emerald-chip");
+                            stats_btn.remove_css_class("amber-chip");
+                            stats_btn.add_css_class(if t.nvidia_rtd3 == "suspended" {
+                                "emerald-chip"
+                            } else {
+                                "amber-chip"
+                            });
+                        }
+                    });
                 }
 
                 // True 0 Hz idle: stop timer completely when no OSD or HUD is active!
@@ -1549,6 +1775,11 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             let t = collect_telemetry(&eng, &mut cpu.borrow_mut());
             println!("=== VIDEO PLAYER LIVE TELEMETRY ({secs}s) ===");
             println!("{}", format_hud(&t));
+            println!(
+                "Position      : {:?}, title {:?}",
+                eng.position_and_duration_secs(),
+                win.title()
+            );
             println!("Speed         : {:.2}x", eng.rate());
             println!(
                 "UI Alignment  : win_w={win_w} close_right={close_x} open_w={open_w} stats_w={stats_w}"
@@ -1582,16 +1813,13 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             &window,
             &engine,
             &cpu_sampler,
-            &open_media_uri,
+            &open_one,
             &apply_speed,
             qa_widgets,
         );
     }
 
-    WindowSession {
-        window,
-        open_uri: open_media_uri,
-    }
+    WindowSession { window, open_files }
 }
 
 #[derive(Clone)]
@@ -1751,7 +1979,12 @@ fn run_stress_suite(
     apply_speed: &Rc<dyn Fn(f64)>,
     qa: UiQaWidgets,
 ) {
-    let clips = match ensure_stress_clips() {
+    let Ok(dir) = tempfile::tempdir() else {
+        eprintln!("Cannot create a temporary video folder");
+        window.close();
+        return;
+    };
+    let clips = match ensure_stress_clips(dir.path()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Stress clip prep failed: {e}");
@@ -1927,7 +2160,8 @@ fn run_stress_suite(
                 errs.borrow_mut().push("pause state did not stick".into());
             }
             if !win.is_fullscreen() {
-                errs.borrow_mut().push("fullscreen() did not enter fullscreen".into());
+                errs.borrow_mut()
+                    .push("fullscreen() did not enter fullscreen".into());
             } else {
                 println!("UI_QA [fullscreen-enter]: is_fullscreen=true OK");
             }
@@ -1944,13 +2178,29 @@ fn run_stress_suite(
                 errs.borrow_mut().push("resume state did not stick".into());
             }
             if win.is_fullscreen() {
-                errs.borrow_mut().push("unfullscreen() did not restore windowed mode".into());
+                errs.borrow_mut()
+                    .push("unfullscreen() did not restore windowed mode".into());
             } else {
                 println!("UI_QA [fullscreen-exit]: is_fullscreen=false OK");
             }
         });
     }
 
+    // Do not report a pass when a pipeline merely negotiated caps but never rendered.
+    let verify_playback = {
+        let errs = ui_qa_errors.clone();
+        Rc::new(move |codec: &str, t: &PlaybackTelemetry| {
+            if t.rendered_frames == 0 || t.open_ready_ms == 0 || t.resolution != "1920x1080" {
+                errs.borrow_mut()
+                    .push(format!("{codec} failed to deliver frames"));
+            } else {
+                println!(
+                    "PLAYBACK_QA [{codec}] rendered={} dropped={}",
+                    t.rendered_frames, t.dropped_frames
+                );
+            }
+        })
+    };
     // 4.5s: Print VP9 snapshot, switch to H.264 + 1.5x speed
     {
         let eng = Rc::clone(engine);
@@ -1958,8 +2208,10 @@ fn run_stress_suite(
         let open_cb = Rc::clone(open_media);
         let set_spd = Rc::clone(apply_speed);
         let h264_path = clips[1].clone();
+        let verify = verify_playback.clone();
         glib::timeout_add_local_once(Duration::from_millis(4500), move || {
             let t = collect_telemetry(&eng, &mut cpu.borrow_mut());
+            verify("VP9", &t);
             println!("=== STRESS SNAPSHOT 1 (4.5s VP9 @ {:.2}x) ===", eng.rate());
             println!("{}", format_hud(&t));
             open_cb(h264_path);
@@ -1974,9 +2226,14 @@ fn run_stress_suite(
         let open_cb = Rc::clone(open_media);
         let set_spd = Rc::clone(apply_speed);
         let hevc_path = clips[2].clone();
+        let verify = verify_playback.clone();
         glib::timeout_add_local_once(Duration::from_millis(8000), move || {
             let t = collect_telemetry(&eng, &mut cpu.borrow_mut());
-            println!("=== STRESS SNAPSHOT 2 (8.0s H.264 @ {:.2}x) ===", eng.rate());
+            verify("H.264", &t);
+            println!(
+                "=== STRESS SNAPSHOT 2 (8.0s H.264 @ {:.2}x) ===",
+                eng.rate()
+            );
             println!("{}", format_hud(&t));
             open_cb(hevc_path);
             set_spd(1.25);
@@ -1991,15 +2248,22 @@ fn run_stress_suite(
         let monitor_done = Rc::clone(&monitor_done);
         let stress_max_stall_ms = Rc::clone(&stress_max_stall_ms);
         let errs = Rc::clone(&ui_qa_errors);
+        let verify = verify_playback.clone();
         glib::timeout_add_local_once(Duration::from_millis(11500), move || {
+            let _keep_clips = dir;
             monitor_done.set(true);
             let t = collect_telemetry(&eng, &mut cpu.borrow_mut());
-            println!("=== STRESS SNAPSHOT 3 (11.5s HEVC @ {:.2}x) ===", eng.rate());
+            verify("HEVC", &t);
+            println!(
+                "=== STRESS SNAPSHOT 3 (11.5s HEVC @ {:.2}x) ===",
+                eng.rate()
+            );
             println!("{}", format_hud(&t));
             println!("=== STRESS SUMMARY ===");
             println!("max_ui_stall_ms={}", stress_max_stall_ms.get());
             let err_list = errs.borrow();
             if err_list.is_empty() {
+                STRESS_PASSED.set(true);
                 println!("ui_layout_qa=PASS");
             } else {
                 eprintln!("ui_layout_qa=FAIL: {}", err_list.join(" | "));
@@ -2010,36 +2274,86 @@ fn run_stress_suite(
     }
 }
 
-fn ensure_stress_clips() -> Result<[String; 3], String> {
-    let dir = PathBuf::from("/tmp/vp-bench");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create /tmp/vp-bench: {e}"))?;
-
+fn ensure_stress_clips(dir: &Path) -> Result<[String; 3], String> {
     let specs = [
         (
             "vp9_1080p60.webm",
             vec![
-                "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=8",
-                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
-                "-c:v", "libvpx-vp9", "-b:v", "4M", "-deadline", "realtime", "-cpu-used", "8",
-                "-row-mt", "1", "-c:a", "libopus", "-b:a", "96k",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=8",
+                "-c:v",
+                "libvpx-vp9",
+                "-b:v",
+                "4M",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-row-mt",
+                "1",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
             ],
         ),
         (
             "h264_1080p60.mp4",
             vec![
-                "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=8",
-                "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=8",
-                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=8",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
             ],
         ),
         (
             "hevc_1080p60.mkv",
             vec![
-                "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=8",
-                "-f", "lavfi", "-i", "sine=frequency=659:sample_rate=48000:duration=8",
-                "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
-                "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "96k",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=8",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "log-level=error",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
             ],
         ),
     ];
@@ -2049,6 +2363,7 @@ fn ensure_stress_clips() -> Result<[String; 3], String> {
         let p = dir.join(file);
         if !p.exists() {
             let status = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error"])
                 .args(&args)
                 .arg(&p)
                 .status()
@@ -2063,47 +2378,59 @@ fn ensure_stress_clips() -> Result<[String; 3], String> {
 }
 
 pub fn normalize_media_uri(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("No video file selected.".into());
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Choose a video file".into());
     }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
-    {
-        if trimmed.starts_with("file://")
-            && gio::File::for_uri(trimmed)
-                .path()
-                .is_some_and(|p| p.is_dir())
-        {
-            return Err("Selected item is a folder — please choose a video file.".into());
+    let path = if raw.contains("://") || raw.starts_with("file:") {
+        let uri =
+            glib::Uri::parse(raw, glib::UriFlags::ENCODED).map_err(|_| "Invalid video address")?;
+        match uri.scheme().as_str() {
+            "http" | "https" if uri.host().is_some_and(|h| !h.is_empty()) => {
+                return Ok(uri.to_string());
+            }
+            "file"
+                if uri
+                    .host()
+                    .is_none_or(|h| h.is_empty() || h.eq_ignore_ascii_case("localhost")) =>
+            {
+                gio::File::for_uri(raw)
+                    .path()
+                    .ok_or("Invalid file address")?
+            }
+            _ => return Err("Choose a local video or an HTTP or HTTPS stream".into()),
         }
-        return Ok(trimmed.to_string());
+    } else {
+        PathBuf::from(raw)
+    };
+    if !path.is_file() {
+        return Err(if path.is_dir() {
+            "Choose video files instead of a folder"
+        } else {
+            "Video file is missing or unavailable"
+        }
+        .into());
     }
-    let path = Path::new(trimmed);
-    if !path.exists() {
-        return Err(format!("File not found: {trimmed}"));
-    }
-    if path.is_dir() {
-        return Err(format!("'{trimmed}' is a folder — please choose a video file."));
-    }
-    let abs = path
-        .canonicalize()
-        .map_err(|e| format!("Cannot open '{trimmed}': {e}"))?;
-    Ok(gio::File::for_path(&abs).uri().to_string())
+    Ok(gio::File::for_path(path).uri().to_string())
 }
 
 pub fn display_name_for_media(uri: &str) -> String {
     if uri.starts_with("file://") {
-        if let Some(base) = gio::File::for_uri(uri).basename() {
-            return base.to_string_lossy().to_string();
-        }
+        return gio::File::for_uri(uri)
+            .basename()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Video".into());
     }
-    uri.rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Video")
-        .to_string()
+    // Never display credentials, signed query parameters or fragments.
+    glib::Uri::parse(uri, glib::UriFlags::NONE)
+        .ok()
+        .and_then(|u| {
+            u.path()
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Video stream".into())
 }
 
 pub fn format_hud(t: &PlaybackTelemetry) -> String {
@@ -2153,12 +2480,38 @@ mod tests {
 
     #[test]
     fn normalizes_paths_with_special_chars() {
-        let p = PathBuf::from("/tmp/vp_uri_test #1.mp4");
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("vp_uri_test #1.mp4");
         let _ = std::fs::write(&p, b"");
         let uri = normalize_media_uri(p.to_str().unwrap()).expect("should normalize existing file");
         let _ = std::fs::remove_file(&p);
-        assert!(uri.starts_with("file:///tmp/"));
+        assert!(uri.starts_with("file:///"));
         assert!(uri.contains("%231.mp4"));
         assert_eq!(display_name_for_media(&uri), "vp_uri_test #1.mp4");
+    }
+
+    #[test]
+    fn validates_file_uris_and_preserves_significant_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("π %23 #.mp4 ");
+        std::fs::write(&file, b"fixture").unwrap();
+        let uri = normalize_media_uri(file.to_str().unwrap()).unwrap();
+        assert_eq!(normalize_media_uri(&uri).unwrap(), uri);
+        assert_eq!(display_name_for_media(&uri), "π %23 #.mp4 ");
+        assert!(normalize_media_uri(&gio::File::for_path(dir.path()).uri()).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(normalize_media_uri(&uri).is_err());
+        assert!(normalize_media_uri("file://remote.invalid/test").is_err());
+        assert!(normalize_media_uri("https:///").is_err());
+    }
+    #[test]
+    fn stream_titles_hide_query_and_credentials() {
+        let uri = "https://example.invalid/Clip%20one.mp4?token=fake#time";
+        assert_eq!(normalize_media_uri(uri).unwrap(), uri);
+        assert_eq!(display_name_for_media(uri), "Clip one.mp4");
+        assert_eq!(
+            display_name_for_media("https://user@example.invalid/"),
+            "Video stream"
+        );
     }
 }

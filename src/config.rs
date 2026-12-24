@@ -69,7 +69,7 @@ impl AppConfig {
     }
 
     pub fn push_recent(&mut self, path: &str) {
-        let trimmed = path.trim();
+        let trimmed = path;
         if trimmed.is_empty() {
             return;
         }
@@ -82,12 +82,11 @@ impl AppConfig {
         let path = config_dir().join("config.json");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
-        fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        // Replace the file atomically, with private permissions from creation.
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(config_dir()).map_err(|e| e.to_string())?;
+        tmp.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        tmp.persist(&path).map_err(|e| format!("Failed to save {}: {e}", path.display()))?;
         Ok(())
     }
 }
@@ -104,7 +103,7 @@ mod tests {
         assert!((clamp_scale(4.50) - 2.00).abs() < 1e-9);
         assert!((clamp_scale(f64::NAN) - DEFAULT_UI_SCALE).abs() < 1e-9);
 
-        assert!((snap_speed(0.5) - 1.0).abs() < 1e-9);
+        assert!((snap_speed(0.5) - 0.5).abs() < 1e-9);
         assert!((snap_speed(1.20) - 1.25).abs() < 1e-9);
         assert!((snap_speed(1.48) - 1.5).abs() < 1e-9);
         assert!((snap_speed(2.8) - 2.0).abs() < 1e-9);

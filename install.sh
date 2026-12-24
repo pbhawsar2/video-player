@@ -2,13 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_SRC="${ROOT_DIR}/target/release/video-player"
-PROFDATA="${ROOT_DIR}/target/pgo-profiles/merged.profdata"
 
 DO_PGO=false
 USE_CONTAINER=false
-FORCE_REBUILD=false
-SET_MIME=true
+SET_MIME=false
 WORKLOAD=""
 
 while [[ $# -gt 0 ]]; do
@@ -34,7 +31,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --rebuild)
-      FORCE_REBUILD=true
+      # Kept for compatibility. Cargo now checks freshness on every install.
+      shift
+      ;;
+    --set-default)
+      SET_MIME=true
       shift
       ;;
     --no-mime)
@@ -50,7 +51,8 @@ while [[ $# -gt 0 ]]; do
       echo "Options:"
       echo "  --pgo [PATH] Run two-pass PGO build using --test-stress + brief 2s video samples"
       echo "  --container  Build inside isolated Fedora container instead of host"
-      echo "  --rebuild    Force re-compilation even if release binary already exists"
+      echo "  --rebuild    Check for changes and rebuild (default)"
+      echo "  --set-default Use Videos for the media types in its desktop entry (opt in)"
       echo "  --no-mime    Skip registering Video Player as default handler for video formats"
       echo "  -h, --help   Show this help message and exit"
       exit 0
@@ -81,37 +83,18 @@ if [[ "${USE_CONTAINER}" == "true" ]]; then
   BUILD_ARGS+=("--container")
 fi
 
-if [[ "${DO_PGO}" == "true" ]] || [[ ! -x "${BIN_SRC}" ]] || [[ "${FORCE_REBUILD}" == "true" ]]; then
-  echo "[video-player] Building optimized release binary..."
-  "${ROOT_DIR}/build.sh" "${BUILD_ARGS[@]}"
-fi
+# Let Cargo check freshness even if a previous release is present.
+"${ROOT_DIR}/build.sh" "${BUILD_ARGS[@]}"
 
 # Step 2: Install standalone binary, icon, and validated desktop integration
 "${ROOT_DIR}/install-desktop.sh"
 
-# Step 3: Register as default handler for supported video MIME types by default
-if [[ "${SET_MIME}" == "true" ]] && command -v xdg-mime >/dev/null 2>&1; then
-  echo "[video-player] Registering Video Player as default handler for video formats..."
-  MIME_TYPES=(
-    video/mp4
-    video/x-matroska
-    video/webm
-    video/quicktime
-    video/x-msvideo
-    video/x-flv
-    video/ogg
-    video/mp2t
-    video/3gpp
-    video/3gpp2
-    video/mpeg
-    video/mp4v-es
-    application/x-matroska
-    video/x-ms-wmv
-    video/divx
-    application/ogg
-  )
+# File associations are a separate, explicit choice.
+if [[ "${SET_MIME}" == "true" ]]; then
+  command -v xdg-mime >/dev/null || { echo "xdg-mime is required for --set-default" >&2; exit 1; }
+  IFS=';' read -ra MIME_TYPES <<< "$(sed -n 's/^MimeType=//p' "${ROOT_DIR}/assets/io.github.videoplayer.App.desktop")"
   for mime in "${MIME_TYPES[@]}"; do
-    xdg-mime default io.github.videoplayer.App.desktop "${mime}" 2>/dev/null || true
+    xdg-mime default io.github.videoplayer.App.desktop "${mime}"
   done
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications" 2>/dev/null || true
@@ -119,16 +102,11 @@ if [[ "${SET_MIME}" == "true" ]] && command -v xdg-mime >/dev/null 2>&1; then
 fi
 
 INSTALLED_BIN="${PREFIX:-$HOME/.local}/bin/video-player"
-if [[ -x "${INSTALLED_BIN}" ]]; then
-  VERSION_CHECK=$("${INSTALLED_BIN}" --version 2>/dev/null || echo "Video Player")
-  echo "[video-player] Integrity Check: ${VERSION_CHECK} is functional."
+VERSION_CHECK=$("${INSTALLED_BIN}" --version)
+echo "[video-player] Verified ${VERSION_CHECK}"
 
-  if [[ ":$PATH:" != *":${PREFIX:-$HOME/.local}/bin:"* ]]; then
-    echo ""
-    echo "[video-player] NOTE: '${PREFIX:-$HOME/.local}/bin' is not currently in your PATH."
-    echo "  Add it by running: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
-    echo ""
-  fi
+if [[ ":${PATH}:" != *":${PREFIX:-$HOME/.local}/bin:"* ]]; then
+  echo "[video-player] To launch from the terminal, add '${PREFIX:-$HOME/.local}/bin' to PATH."
 fi
 
-echo "[video-player] Done! Launch 'Video Player' from GNOME or double-click any video file."
+echo "[video-player] Done! Launch 'Videos' from GNOME or choose it in Open With."

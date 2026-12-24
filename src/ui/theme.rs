@@ -8,24 +8,28 @@ pub fn spx(base_px: f64, scale: f64) -> i32 {
 /// ultra-slim top header bar + comfortable, user-friendly bottom playback & seek controls.
 pub fn build_css(scale: f64) -> String {
     let s = clamp_scale(scale);
-    let pt = |base: f64| -> String { format!("{:.2}pt", base * s) };
+    let pt = |base: f64| -> String {
+        let v = ((base * s) * 2.0).round() / 2.0;
+        format!("{v:.1}pt")
+    };
     let px = |base: f64| -> i32 { spx(base, s) };
 
     let f_brand = pt(10.0);
     let f_body = pt(9.2);
     let f_pill = pt(8.6);
     let f_mono_sm = pt(8.1);
-    let f_heading = pt(14.0);
+    let f_heading = pt(12.5);
+    let f_sub = pt(8.5);
     let f_hud = pt(8.4);
 
-    let pad_hdr_v = px(3.0);
+    let pad_hdr_v = px(4.0);
     let pad_hdr_h = px(8.0);
-    let pad_card = px(22.0);
-    let hdr_btn_h = px(24.0);
+    let pad_card = px(20.0);
+    let hdr_btn_h = px(25.0);
     let osd_btn_h = px(30.0);
     let osd_icon_sz = px(18.0);
-    let pad_btn_h = px(9.0);
-    let px_chip_w = px(104.0);
+    let pad_btn_h = px(10.0);
+    let px_chip_w = px(100.0);
 
     format!(
         r#"
@@ -70,7 +74,7 @@ window, .root-canvas {{
 
 .welcome-card {{
     background-color: #0E1524;
-    border: 1px solid rgba(148, 163, 184, 0.13);
+    border: 1.5px solid rgba(148, 163, 184, 0.16);
     border-radius: 14px;
     padding: {pad_card}px;
 }}
@@ -83,7 +87,7 @@ window, .root-canvas {{
 
 .welcome-sub {{
     color: #94A3B8;
-    font-size: {f_body};
+    font-size: {f_sub};
 }}
 
 button.vp-btn, menubutton.vp-speed > button {{
@@ -123,9 +127,9 @@ button.vp-btn.primary-cta {{
     background-color: #0284C7;
     color: #FFFFFF;
     border: none;
-    padding: 0 {px_16}px;
-    min-height: {px_32}px;
-    border-radius: 7px;
+    padding: 0 {pad_btn_h}px;
+    min-height: {hdr_btn_h}px;
+    border-radius: 6px;
 }}
 
 button.vp-btn.primary-cta:hover {{
@@ -187,7 +191,7 @@ menubutton.vp-speed > button {{
     font-family: "Adwaita Mono", monospace;
     font-size: {f_pill};
     font-weight: 700;
-    padding: 0 {px_9}px;
+    padding: 0 {pad_btn_h}px;
 }}
 
 menubutton.vp-speed > button:hover {{
@@ -197,10 +201,10 @@ menubutton.vp-speed > button:hover {{
 
 popover.speed-popover > contents {{
     background-color: #0E1524;
-    border: 1px solid rgba(148, 163, 184, 0.16);
+    border: 1.5px solid rgba(56, 189, 248, 0.30);
     border-radius: 9px;
-    padding: 4px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    padding: {px_4}px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.68);
 }}
 
 button.speed-choice {{
@@ -210,13 +214,13 @@ button.speed-choice {{
     border: none;
     min-height: {hdr_btn_h}px;
     min-width: 0;
-    padding: 0 {px_9}px;
+    padding: {px_4}px {pad_btn_h}px;
     border-radius: 6px;
     background-color: transparent;
-    color: #94A3B8;
+    color: #CBD5E1;
     font-family: "Adwaita Mono", monospace;
-    font-size: {f_mono_sm};
-    font-weight: 700;
+    font-size: {f_pill};
+    font-weight: 600;
 }}
 
 button.speed-choice:hover {{
@@ -248,10 +252,29 @@ button.recent-btn:hover {{
     color: #FFFFFF;
 }}
 
+button.osd-icon-btn:disabled, scale.seek-bar:disabled {{
+    color: #64748B;
+    opacity: 0.65;
+}}
+menubutton.vp-speed.looping > button {{
+    background-color: rgba(56,189,248,0.20);
+    color: #7DD3FC;
+}}
+button.osd-icon-btn:focus-visible, button.vp-btn:focus-visible, button.speed-choice:focus-visible,
+menubutton.vp-speed > button:focus-visible, button.recent-btn:focus-visible {{
+    outline: 2px solid #38BDF8;
+    outline-offset: -2px;
+}}
+.osd-bar.error-banner {{
+    background-color: #25161F;
+    border-color: rgba(248,113,113,0.5);
+    color: #F8FAFC;
+    padding: {pad_btn_h}px;
+}}
 .osd-bar {{
     background-color: rgba(8, 12, 20, 0.90);
     border-radius: 11px;
-    border: 1px solid rgba(148, 163, 184, 0.16);
+    border: 1.5px solid rgba(148, 163, 184, 0.18);
     padding: 5px 10px;
 }}
 
@@ -316,9 +339,16 @@ scale.seek-bar slider {{
     background-color: #F8FAFC;
     border: 2px solid #38BDF8;
     border-radius: 999px;
-    min-width: 15px;
-    min-height: 15px;
+    min-width: 12px;
+    min-height: 12px;
     margin: -5px;
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
+    transition: box-shadow 120ms ease, background-color 120ms ease;
+}}
+
+scale.seek-bar slider:hover {{
+    background-color: #FFFFFF;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
 }}
 
 scale.vol-bar trough {{
@@ -337,9 +367,16 @@ scale.vol-bar slider {{
     background-color: #F8FAFC;
     border: 2px solid #38BDF8;
     border-radius: 999px;
-    min-width: 12px;
-    min-height: 12px;
-    margin: -4px;
+    min-width: 10px;
+    min-height: 10px;
+    margin: -5px;
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
+    transition: box-shadow 120ms ease, background-color 120ms ease;
+}}
+
+scale.vol-bar slider:hover {{
+    background-color: #FFFFFF;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
 }}
 
 scrollbar slider {{
@@ -353,9 +390,7 @@ scrollbar slider:hover {{
     background-color: #38BDF8;
 }}
 "#,
-        px_16 = px(16.0),
-        px_32 = px(32.0),
-        px_9 = px(9.0),
+        px_4 = px(4.0),
         px_8 = px(8.0),
     )
 }

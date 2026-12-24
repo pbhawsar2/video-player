@@ -144,6 +144,24 @@ pub fn apply_process_gpu_isolation(force_nvidia: bool) -> DisplayTopology {
 pub fn apply_gst_codec_ranks(route: GpuRoute, policy: CodecPolicy) {
     let reg = gst::Registry::get();
 
+    // Loading the entire libav plugin for the first AAC track can block
+    // GTK on the dynamic loader lock. Prefer the dedicated decoder when
+    // installed, while respecting explicit AAC rank overrides in
+    // GST_PLUGIN_FEATURE_RANK and keeping libav as fallback.
+    let user_ranked_aac = std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_some_and(|raw| {
+        raw.to_str().is_none_or(|spec| {
+            has_feature_rank_override(spec, "fdkaacdec")
+                || has_feature_rank_override(spec, "avdec_aac")
+        })
+    });
+    if !user_ranked_aac
+        && let Some(fdk) = reg.lookup_feature("fdkaacdec")
+        && fdk.rank() > gst::Rank::NONE
+        && fdk.rank() <= gst::Rank::PRIMARY
+    {
+        fdk.set_rank(gst::Rank::PRIMARY + 1);
+    }
+
     let nv_features = [
         "nvav1dec",
         "nvh264dec",
@@ -204,6 +222,12 @@ pub fn apply_gst_codec_ranks(route: GpuRoute, policy: CodecPolicy) {
     }
 }
 
+fn has_feature_rank_override(spec: &str, feature: &str) -> bool {
+    spec.split(',')
+        .filter_map(|entry| entry.trim().split_once(':'))
+        .any(|(name, _)| name.trim() == feature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +238,18 @@ mod tests {
         let p_dual = app_gst_registry_path(GpuRoute::AllowNvidiaDgpu);
         assert!(p_igpu.ends_with("video-player/gstreamer-registry-igpu.bin"));
         assert!(p_dual.ends_with("video-player/gstreamer-registry-dual.bin"));
+    }
+
+    #[test]
+    fn feature_rank_override_matches_only_named_features() {
+        let va_only = "vah264dec:258,vah265dec:258,vavp9dec:258";
+        assert!(!has_feature_rank_override(va_only, "fdkaacdec"));
+        assert!(!has_feature_rank_override(va_only, "avdec_aac"));
+        assert!(has_feature_rank_override(va_only, "vah264dec"));
+        assert!(has_feature_rank_override(
+            "vah264dec:258, fdkaacdec:MARGINAL",
+            "fdkaacdec"
+        ));
+        assert!(has_feature_rank_override("avdec_aac:300", "avdec_aac"));
     }
 }

@@ -13,12 +13,14 @@ name = "video-player"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2"
 clap = { version = "4", features = ["derive"] }
 gstreamer = { version = "0.25", features = ["v1_28"] }
 gtk4 = { version = "0.11", features = ["v4_24"] }
 libadwaita = { version = "0.9", features = ["v1_10"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 
 [profile.release]
 opt-level = 3
