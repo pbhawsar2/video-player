@@ -178,9 +178,6 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     //   never sit over the playing video when resizing or watching) and only reveals
     //   when the user moves the pointer to the top strip (y <= 38px).
     // =========================================================================
-    let app_icon = gtk4::Image::from_icon_name(APP_ID);
-    app_icon.set_pixel_size(spx(20.0, current_scale.get()));
-    app_icon.set_valign(gtk4::Align::Center);
 
     let brand_lbl = gtk4::Label::new(Some("Videos"));
     brand_lbl.add_css_class("brand-title");
@@ -231,7 +228,6 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let win_sep = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     win_sep.add_css_class("win-sep");
     win_sep.set_valign(gtk4::Align::Center);
-    win_sep.set_margin_start(2);
     win_sep.set_margin_end(2);
 
     let min_ctrl = {
@@ -276,20 +272,21 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         c
     };
 
-    let header_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let header_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     header_box.add_css_class("top-header");
     header_box.set_hexpand(true);
-    header_box.append(&app_icon);
     header_box.append(&brand_lbl);
     header_box.append(&now_playing_lbl);
     header_box.append(&open_btn);
     header_box.append(&stats_btn);
     header_box.append(&theme::appearance_menu());
-    header_box.append(&win_sep);
-    header_box.append(&min_ctrl);
-    header_box.append(&max_ctrl);
-    header_box.append(&fs_ctrl);
-    header_box.append(&close_ctrl);
+    let win_ctrl_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    win_ctrl_box.append(&win_sep);
+    win_ctrl_box.append(&min_ctrl);
+    win_ctrl_box.append(&max_ctrl);
+    win_ctrl_box.append(&fs_ctrl);
+    win_ctrl_box.append(&close_ctrl);
+    header_box.append(&win_ctrl_box);
 
     let header_handle = gtk4::WindowHandle::new();
     header_handle.set_hexpand(true);
@@ -1291,13 +1288,11 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let current_scale = Rc::clone(&current_scale);
         let cfg_rc = Rc::clone(&config);
         let css = css.clone();
-        let ic = app_icon.clone();
         let vs = vol_scale.clone();
         Rc::new(move |next_scale: f64| {
             let clamped = clamp_scale(next_scale);
             current_scale.set(clamped);
             css.load_from_string(&build_css(clamped));
-            ic.set_pixel_size(spx(20.0, clamped));
             vs.set_width_request(spx(112.0, clamped));
             let mut cfg = cfg_rc.borrow_mut();
             cfg.ui_scale = clamped;

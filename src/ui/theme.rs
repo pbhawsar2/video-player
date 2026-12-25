@@ -122,7 +122,7 @@ pub fn build_css(scale: f64) -> String {
     };
     let px = |base: f64| -> i32 { spx(base, s) };
 
-    let f_brand = pt(10.0);
+    let f_brand = pt(11.5);
     let f_body = pt(9.2);
     let f_pill = pt(8.6);
     let f_mono_sm = pt(8.1);
@@ -130,8 +130,8 @@ pub fn build_css(scale: f64) -> String {
     let f_sub = pt(8.5);
     let f_hud = pt(8.4);
 
-    let pad_hdr_v = px(4.0);
-    let pad_hdr_h = px(8.0);
+    let pad_hdr_v = px(6.0);
+    let pad_hdr_h = px(14.0).max(14);
     let pad_card = px(16.0);
     let hdr_btn_h = px(27.0);
     let osd_btn_h = px(30.0);
@@ -207,7 +207,7 @@ window, .root-canvas {{
     color: var(--ink);
     font-weight: 800;
     font-size: {f_brand};
-    letter-spacing: 0.2px;
+    letter-spacing: -0.35px;
 }}
 
 .now-playing-title {{

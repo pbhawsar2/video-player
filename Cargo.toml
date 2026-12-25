@@ -1,6 +1,6 @@
 [package]
 name = "video-player"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Ultra-low-power AMD VA-API DMA-BUF + GNOME Wayland native Video Player"
 
