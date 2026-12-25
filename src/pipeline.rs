@@ -286,26 +286,25 @@ fn run_pipeline_actor(
     let mut meta_resolved = false;
     let mut dims_emitted = false;
     let mut open_started_at: Option<Instant> = None;
-    let mut last_vol = f64::from_bits(shared.volume_bits.load(Ordering::Acquire));
-    let mut last_muted = shared.desired_muted.load(Ordering::Acquire);
 
     loop {
-        // Sleep deeply (10s) when OSD is hidden and stream metadata is already resolved;
-        // wake every 250ms only while the user can actually see the seek bar or during initial preroll.
-        let poll_ms = if active_pipe.is_some() && shared.want_playing.load(Ordering::Acquire) {
-            if shared.ui_visible.load(Ordering::Acquire) || !meta_resolved {
-                250
-            } else {
-                10_000
+        // Bus events and commands wake the actor, including when paused or
+        // hidden. Keep a deadline during preroll even if playback was paused.
+        let poll = open_started_at.is_some()
+            || (active_pipe.is_some()
+                && shared.want_playing.load(Ordering::Acquire)
+                && (shared.ui_visible.load(Ordering::Acquire) || !meta_resolved));
+        let first_cmd = if poll {
+            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            10_000
-        };
-
-        let first_cmd = match cmd_rx.recv_timeout(Duration::from_millis(poll_ms)) {
-            Ok(c) => Some(c),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match cmd_rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
         };
 
         let mut latest_open: Option<String> = None;
@@ -319,6 +318,8 @@ fn run_pipeline_actor(
         let mut got_async_done = false;
         let mut do_stop = false;
         let mut do_shutdown = false;
+        let mut sync_audio = false;
+        let mut refresh_position = first_cmd.is_none();
 
         let mut process_cmd = |cmd: PipelineCmd| match cmd {
             PipelineCmd::Open(id, uri) => {
@@ -361,7 +362,8 @@ fn run_pipeline_actor(
                 skip += delta;
                 eos = false;
             }
-            PipelineCmd::SyncAudio | PipelineCmd::WakeUi => {}
+            PipelineCmd::SyncAudio => sync_audio = true,
+            PipelineCmd::WakeUi => refresh_position = true,
             PipelineCmd::Shutdown => do_shutdown = true,
         };
 
@@ -483,23 +485,21 @@ fn run_pipeline_actor(
             }
         }
 
-        let dv = f64::from_bits(shared.volume_bits.load(Ordering::Acquire));
-        let dm = shared.desired_muted.load(Ordering::Acquire);
-        if let Ok(guard) = shared.active_vol.lock() {
-            if let Some(ref vol) = *guard {
-                if (dv - last_vol).abs() > 0.002 {
-                    vol.set_property("volume", dv);
-                    last_vol = dv;
-                }
-                if dm != last_muted {
-                    vol.set_property("mute", dm);
-                    last_muted = dm;
-                }
+        if sync_audio {
+            let dv = f64::from_bits(shared.volume_bits.load(Ordering::Acquire));
+            let dm = shared.desired_muted.load(Ordering::Acquire);
+            let volume = shared.active_vol.lock().ok().and_then(|v| v.clone());
+            if let Some(vol) = volume {
+                vol.set_property("volume", dv);
+                vol.set_property("mute", dm);
             }
         }
 
         if let Some(ref pipe) = active_pipe {
-            if shared.ui_visible.load(Ordering::Acquire) || got_async_done {
+            if got_async_done
+                || ((refresh_position || latest_play.is_some())
+                    && shared.ui_visible.load(Ordering::Acquire))
+            {
                 if let Some(pos) = pipe.query_position::<gst::ClockTime>() {
                     shared.pos_ns.store(pos.nseconds(), Ordering::Release);
                 }
@@ -686,6 +686,7 @@ fn build_and_start_pipeline(
     let vqueue_weak = vqueue.downgrade();
     let pipe_weak = pipe.downgrade();
     let shared_for_pad = Arc::clone(shared);
+    let audio_tx = cmd_tx.clone();
     let audio_attached = Arc::new(AtomicBool::new(false));
 
     vsrc.connect_pad_added(move |_src, pad| {
@@ -718,6 +719,8 @@ fn build_and_start_pipeline(
         } else if is_audio && !audio_attached.swap(true, Ordering::AcqRel) {
             if let Some(parent_pipe) = pipe_weak.upgrade() {
                 attach_audio_branch(&parent_pipe, pad, &shared_for_pad);
+                // Replay any volume or mute change received during branch setup.
+                let _ = audio_tx.send(PipelineCmd::SyncAudio);
             }
         }
     });

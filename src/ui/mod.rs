@@ -559,6 +559,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
 
     // Shared state
     let seek_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let displayed_time = Rc::new(Cell::new(None));
     let last_seek_sent: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let tap_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let seeking_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -725,6 +726,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
         let show_bar = Rc::clone(&show_playback_bar);
         let pending = seek_debounce.clone();
         let seeking = seeking_until.clone();
+        let last_sent = last_seek_sent.clone();
+        let displayed = displayed_time.clone();
         let queue = queue.clone();
         let prev = prev_btn.clone();
         let next = next_btn.clone();
@@ -735,6 +738,8 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                 id.remove();
             }
             seeking.set(None);
+            last_sent.set(None);
+            displayed.set(None);
             let uri = raw_input;
             let (index, total) = queue.borrow().position();
             prev.set_visible(total > 1);
@@ -1013,24 +1018,18 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             seeking_until.set(Some(now + Duration::from_millis(320)));
             time_label.set_text(&format!("{} / {}", fmt_time(target), fmt_time(max_v)));
 
-            let can_fire_now = last_seek_sent
-                .get()
-                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(40));
-
-            if can_fire_now {
-                if let Some(prev) = seek_debounce.borrow_mut().take() {
-                    prev.remove();
-                }
+            let delay = seek_delay(last_seek_sent.get(), now);
+            if let Some(prev) = seek_debounce.borrow_mut().take() {
+                prev.remove();
+            }
+            if delay.is_zero() {
                 last_seek_sent.set(Some(now));
                 eng.seek_secs(target);
             } else {
-                if let Some(prev) = seek_debounce.borrow_mut().take() {
-                    prev.remove();
-                }
                 let eng = Rc::clone(&eng);
                 let slot = Rc::clone(&seek_debounce);
                 let last_sent = Rc::clone(&last_seek_sent);
-                let id = glib::timeout_add_local_once(Duration::from_millis(40), move || {
+                let id = glib::timeout_add_local_once(delay, move || {
                     *slot.borrow_mut() = None;
                     last_sent.set(Some(Instant::now()));
                     eng.seek_secs(target);
@@ -1637,6 +1636,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             let has_media = Rc::clone(&has_media);
             let speed_popover = speed_popover.clone();
 
+            let last_display = displayed_time.clone();
             glib::timeout_add_local(Duration::from_millis(250), move || {
                 drain_ev();
 
@@ -1662,10 +1662,20 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
                     let (pos, dur) = eng.position_and_duration_secs();
                     seek_scale.set_sensitive(dur > 0.1);
                     if dur > 0.1 {
-                        seek_scale.set_range(0.0, dur);
-                        seek_scale.set_value(pos);
+                        if seek_scale.adjustment().upper() != dur {
+                            seek_scale.set_range(0.0, dur);
+                        }
+                        if seek_scale.value() != pos {
+                            seek_scale.set_value(pos);
+                        }
                     }
-                    time_label.set_text(&format!("{} / {}", fmt_time(pos), fmt_time(dur)));
+                    let display = (pos as u64, dur as u64);
+                    if last_display.replace(Some(display)) != Some(display) {
+                        time_label.set_text(&format!("{} / {}", fmt_time(pos), fmt_time(dur)));
+                    }
+                } else {
+                    // Scrubbing and opening a file can override the label.
+                    last_display.set(None);
                 }
 
                 let div = hdiv.get().wrapping_add(1);
@@ -2507,5 +2517,22 @@ mod tests {
             display_name_for_media("https://user@example.invalid/"),
             "Video stream"
         );
+    }
+}
+
+/// Throttle against the previous send, not the last pointer event.
+fn seek_delay(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |sent| {
+        Duration::from_millis(40).saturating_sub(now.saturating_duration_since(sent))
+    })
+}
+
+#[test]
+fn seek_deadline_does_not_slide_with_pointer_motion() {
+    let start = Instant::now();
+    assert!(seek_delay(None, start).is_zero());
+    for ms in [1, 10, 25, 39, 40, 80] {
+        let delay = seek_delay(Some(start), start + Duration::from_millis(ms));
+        assert_eq!(delay, Duration::from_millis(40u64.saturating_sub(ms)));
     }
 }
