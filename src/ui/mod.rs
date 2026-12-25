@@ -111,7 +111,6 @@ pub fn run_gui(opts: LaunchOptions) -> glib::ExitCode {
 }
 
 fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
-    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
 
     let mut init_cfg = AppConfig::load();
     if let Some(s) = opts.ui_scale {
@@ -235,10 +234,9 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     win_sep.set_margin_start(2);
     win_sep.set_margin_end(2);
 
-    let ctrl_scale = current_scale.get();
     let min_ctrl = {
         let w = window.clone();
-        let c = make_win_ctrl_button(WinCtrlKind::Minimize, &window, ctrl_scale, move || {
+        let c = make_win_ctrl_button(WinCtrlKind::Minimize, &window, move || {
             w.minimize();
         });
         c.set_valign(gtk4::Align::Center);
@@ -246,7 +244,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     };
     let max_ctrl = {
         let w = window.clone();
-        let c = make_win_ctrl_button(WinCtrlKind::Maximize, &window, ctrl_scale, move || {
+        let c = make_win_ctrl_button(WinCtrlKind::Maximize, &window, move || {
             if w.is_maximized() {
                 w.unmaximize();
             } else {
@@ -259,7 +257,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let fs_ctrl = {
         let w = window.clone();
         let fs = Rc::clone(&is_fullscreen);
-        let c = make_win_ctrl_button(WinCtrlKind::Fullscreen, &window, ctrl_scale, move || {
+        let c = make_win_ctrl_button(WinCtrlKind::Fullscreen, &window, move || {
             if fs.get() {
                 w.unfullscreen();
             } else {
@@ -271,7 +269,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     };
     let close_ctrl = {
         let w = window.clone();
-        let c = make_win_ctrl_button(WinCtrlKind::Close, &window, ctrl_scale, move || {
+        let c = make_win_ctrl_button(WinCtrlKind::Close, &window, move || {
             w.close();
         });
         c.set_valign(gtk4::Align::Center);
@@ -286,6 +284,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     header_box.append(&now_playing_lbl);
     header_box.append(&open_btn);
     header_box.append(&stats_btn);
+    header_box.append(&theme::appearance_menu());
     header_box.append(&win_sep);
     header_box.append(&min_ctrl);
     header_box.append(&max_ctrl);

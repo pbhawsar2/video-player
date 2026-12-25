@@ -2,13 +2,17 @@
 
 Ultra-low-power, bezel-less native Linux video player in **Rust (Edition 2024) + GTK 4.24 + Libadwaita 1.10 + GStreamer 1.28**, tuned for Fedora/GNOME Wayland hybrid **AMD iGPU (`VCN` + `DMA-BUF`) + NVIDIA dGPU (`RTD3 suspended`)** laptops. Companion 3-layer architecture to `Photos`.
 
+## Desktop appearance
+
+Open the sun button in the title bar to choose **System**, **Light** or **Dark**. System follows GNOME. The app saves your choice separately from UI zoom. Use `--scale 1.2` to launch at 120% scale.
+
 ## Architecture
 
 | Layer | Path | Role |
 | :--- | :--- | :--- |
 | Core | `src/core/playback.rs` | Pure, toolkit/HW-agnostic: time formatting, speed presets/snapping, UI scale clamping |
 | Hardware | `src/hw/` | `policy.rs` (DRM connector topology, RTD3 isolation, per-route GSt registry, codec ranks), `telemetry.rs` (dynamic PCI RTD3, `BAT*`/APU watts, fan RPM, RSS, CPU% 16T, I/O) |
-| UI | `src/ui/` | `mod.rs` (session, `0 Hz` event-driven idle loop, auto-hiding controls, aspect auto-fit, gestures, QA suite), `theme.rs` (obsidian/cyan-emerald CSS + `spx()`), `win_controls.rs` (Cairo window buttons) |
+| UI | `src/ui/` | `mod.rs` (session, `0 Hz` event-driven idle loop, auto-hiding controls, aspect auto-fit, gestures, QA suite), `theme.rs` (light and dark CSS + `spx()`), `win_controls.rs` (Cairo window buttons) |
 | Media / Config | `src/pipeline.rs`, `src/config.rs`, `src/lib.rs`, `src/main.rs` | Event-driven GStreamer actor (`NV12`/`P010` `DMA-BUF` → `gtk4paintablesink` → `GtkGraphicsOffload`, `1 MiB` `filesrc` blocks, `dav1ddec` throttle, `pipewiresink` `media.role=Movie`), `~/.config/video-player/config.json`, CLI |
 
 Key optimizations: zero-copy VCN decode (H.264/VP9/HEVC 8/10-bit) + Wayland Direct Scanout, per-route GSt registries (`gstreamer-registry-{igpu,dual}.bin`), throttled SW AV1 (`n-threads=4` battery / `6` AC, `max-frame-delay=2`), `0 Hz` idle wakeups once overlays hide, Zen 3 + Fat LTO (`~1.2 MiB` standalone binary).

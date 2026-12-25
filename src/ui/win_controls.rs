@@ -1,4 +1,3 @@
-use super::theme::spx;
 use gtk4::cairo;
 use gtk4::prelude::*;
 use std::cell::Cell;
@@ -12,12 +11,9 @@ pub enum WinCtrlKind {
     Close,
 }
 
-/// Custom vector-drawn window control button matching the dark obsidian `#111927` / `#26334A`
-/// and `#38BDF8` Cyan (or `#F87171` Coral for Close) aesthetic of `system-monitor`.
 pub fn make_win_ctrl_button<W, F>(
     kind: WinCtrlKind,
     window: &W,
-    scale: f64,
     on_click: F,
 ) -> gtk4::Button
 where
@@ -25,8 +21,6 @@ where
     F: Fn() + 'static,
 {
     let da = gtk4::DrawingArea::builder()
-        .content_width(spx(27.0, scale))
-        .content_height(spx(25.0, scale))
         .focusable(false)
         .can_focus(false)
         .build();
@@ -155,31 +149,33 @@ fn draw_button(
     let rh = (h - 1.0).max(1.0);
     let radius = (h * 0.22).clamp(4.5, 6.5);
 
-    // Subtle obsidian & muted slate palette with clean anti-aliased edge contrast
-    let (bg, border, fg) = if kind == WinCtrlKind::Close {
-        if pressed {
-            ((0.24, 0.08, 0.11), (0.973, 0.443, 0.443), (1.0, 1.0, 1.0))
-        } else if hovered {
-            ((0.18, 0.07, 0.10), (0.85, 0.35, 0.38), (0.973, 0.443, 0.443))
+    let dark = libadwaita::StyleManager::default().is_dark();
+    let (bg, border, fg) = if kind == WinCtrlKind::Close && (hovered || pressed) {
+        (0xBC2644, 0xBC2644, 0xFFFFFF)
+    } else if pressed || hovered || active_state {
+        if dark {
+            (0x343947, 0x526392, 0x98B4FF)
         } else {
-            ((0.075, 0.110, 0.173), (0.133, 0.184, 0.271), (0.706, 0.765, 0.839))
+            (0xDFE6F3, 0xA9BDE6, 0x3055BD)
         }
-    } else if pressed {
-        ((0.043, 0.067, 0.118), (0.220, 0.741, 0.973), (0.973, 0.980, 0.988))
-    } else if hovered || active_state {
-        ((0.095, 0.153, 0.247), (0.220, 0.65, 0.90), (0.973, 0.980, 0.988))
+    } else if dark {
+        (0x272A35, 0x343947, 0xD1D6E5)
     } else {
-        ((0.075, 0.110, 0.173), (0.133, 0.184, 0.271), (0.706, 0.765, 0.839))
+        (0xEDF1F8, 0xDFE6F3, 0x35415A)
+    };
+    let set_color = |rgb: u32| {
+        let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.0;
+        cr.set_source_rgb(channel(16), channel(8), channel(0));
     };
 
     draw_rounded_rect(cr, x, y, rw, rh, radius);
-    cr.set_source_rgb(bg.0, bg.1, bg.2);
+    set_color(bg);
     let _ = cr.fill_preserve();
-    cr.set_source_rgb(border.0, border.1, border.2);
+    set_color(border);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
 
-    cr.set_source_rgb(fg.0, fg.1, fg.2);
+    set_color(fg);
     cr.set_line_width((h * 0.06).clamp(1.55, 2.2));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
@@ -213,9 +209,9 @@ fn draw_button(
                 let fx = cx - s * 0.5 - off;
                 let fy = cy - s * 0.5 + off;
                 draw_rounded_rect(cr, fx, fy, s, s, 1.4);
-                cr.set_source_rgb(bg.0, bg.1, bg.2);
+                set_color(bg);
                 let _ = cr.fill_preserve();
-                cr.set_source_rgb(fg.0, fg.1, fg.2);
+                set_color(fg);
                 let _ = cr.stroke();
             }
         }
