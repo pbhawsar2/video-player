@@ -176,13 +176,13 @@ fn draw_button(
     let _ = cr.stroke();
 
     set_color(fg);
-    cr.set_line_width((h * 0.06).clamp(1.55, 2.2));
+    cr.set_line_width((h * 0.067).clamp(1.6, 3.2));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
     let cx = w * 0.5;
     let cy = h * 0.5;
-    let unit = (h * 0.18).clamp(4.0, 7.0);
+    let unit = (h * 0.23).max(4.0);
 
     match kind {
         WinCtrlKind::Minimize => {

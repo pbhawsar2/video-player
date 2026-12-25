@@ -14,6 +14,7 @@ const DARK: &str = ":root {
     --muted: #A5AEC4;
     --quiet: #79849E;
     --focus: #98B4FF;
+    --ring: #89A6FF;
     --positive: #53DFB1;
     --warning: #FFD080;
     --danger: #FF8896;
@@ -34,6 +35,7 @@ const LIGHT: &str = ":root {
     --muted: #53617B;
     --quiet: #64718A;
     --focus: #3055BD;
+    --ring: #4665DA;
     --positive: #087655;
     --warning: #925000;
     --danger: #BC2644;
@@ -133,7 +135,12 @@ pub fn build_css(scale: f64) -> String {
     let pad_card = px(16.0);
     let hdr_btn_h = px(27.0);
     let osd_btn_h = px(30.0);
-    let osd_icon_sz = px(18.0);
+    let osd_icon_sz = px(20.0);
+    let toolbar_icon = px(18.0);
+    let track = 2 * px(3.0);
+    let thumb = 2 * px(8.0);
+    let core = thumb - 4; // Two 2px borders
+    let inset = (thumb - track) / 2;
     let pad_btn_h = px(10.0);
     let px_chip_w = px(100.0);
 
@@ -141,6 +148,7 @@ pub fn build_css(scale: f64) -> String {
         r#"
 
 menubutton.appearance > button {{
+    -gtk-icon-size: {toolbar_icon}px;
     min-width: {hdr_btn_h}px;
     min-height: {hdr_btn_h}px;
     padding: 0;
@@ -231,6 +239,7 @@ window, .root-canvas {{
 }}
 
 button.vp-btn, menubutton.vp-speed > button {{
+    -gtk-icon-size: {toolbar_icon}px;
     background-image: none;
     box-shadow: none;
     margin: 0;
@@ -457,25 +466,30 @@ button.vp-win-ctrl-btn:focus {{
     min-height: 14px;
 }}
 
+scale.seek-bar {{
+    padding: 0 {pad_btn_h}px;
+    min-height: {hdr_btn_h}px;
+}}
+
 scale.seek-bar trough {{
     background-color: alpha(var(--muted), 0.26);
     border-radius: 999px;
-    min-height: 6px;
+    min-height: {track}px;
 }}
 
 scale.seek-bar highlight {{
     background-color: var(--focus);
     border-radius: 999px;
-    min-height: 6px;
+    min-height: {track}px;
 }}
 
 scale.seek-bar slider {{
     background-color: #FFFFFF;
     border: 2px solid var(--focus);
     border-radius: 999px;
-    min-width: 12px;
-    min-height: 12px;
-    margin: -5px;
+    min-width: {core}px;
+    min-height: {core}px;
+    margin: -{inset}px;
     box-shadow: 0 0 0 0 alpha(var(--focus), 0);
     transition: box-shadow 120ms ease, background-color 120ms ease;
 }}
@@ -485,25 +499,30 @@ scale.seek-bar slider:hover {{
     box-shadow: 0 0 0 3px alpha(var(--focus), 0.28);
 }}
 
+scale.vol-bar {{
+    padding: 0 {pad_btn_h}px;
+    min-height: {hdr_btn_h}px;
+}}
+
 scale.vol-bar trough {{
     background-color: alpha(var(--muted), 0.24);
     border-radius: 999px;
-    min-height: 5px;
+    min-height: {track}px;
 }}
 
 scale.vol-bar highlight {{
     background-color: var(--focus);
     border-radius: 999px;
-    min-height: 5px;
+    min-height: {track}px;
 }}
 
 scale.vol-bar slider {{
     background-color: #FFFFFF;
     border: 2px solid var(--focus);
     border-radius: 999px;
-    min-width: 10px;
-    min-height: 10px;
-    margin: -5px;
+    min-width: {core}px;
+    min-height: {core}px;
+    margin: -{inset}px;
     box-shadow: 0 0 0 0 alpha(var(--focus), 0);
     transition: box-shadow 120ms ease, background-color 120ms ease;
 }}

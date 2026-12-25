@@ -462,7 +462,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
     let vol_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.5, 0.05);
     vol_scale.add_css_class("vol-bar");
     vol_scale.set_draw_value(false);
-    vol_scale.set_width_request(spx(80.0, current_scale.get()));
+    vol_scale.set_width_request(spx(112.0, current_scale.get()));
     vol_scale.set_focusable(false);
     vol_scale.set_valign(gtk4::Align::Center);
     vol_scale.set_value(init_vol);
@@ -1298,7 +1298,7 @@ fn build_ui(app: &adw::Application, opts: &LaunchOptions) -> WindowSession {
             current_scale.set(clamped);
             css.load_from_string(&build_css(clamped));
             ic.set_pixel_size(spx(20.0, clamped));
-            vs.set_width_request(spx(80.0, clamped));
+            vs.set_width_request(spx(112.0, clamped));
             let mut cfg = cfg_rc.borrow_mut();
             cfg.ui_scale = clamped;
             if !is_test_session {
